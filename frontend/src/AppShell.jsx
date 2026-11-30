@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Sidebar } from './components/layout/Sidebar';
+import { GmailBanner } from './components/layout/GmailBanner';
 import { Topbar } from './components/layout/Topbar';
 import { NewContactModal } from './components/ContactForm';
 import { HoyView } from './views/HoyView';
@@ -690,6 +691,8 @@ function AuthenticatedApp({ theme, toggleTheme }) {
       />
 
       <main className="flex flex-col gap-4 p-4 pt-[60px] md:p-6 md:gap-6">
+
+        <GmailBanner status={gmailStatus} loading={gmailStatusQuery.isPlaceholderData} />
 
         {/* ── Header mobile: hamburguesa + título de página ── */}
         <header
