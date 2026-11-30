@@ -72,7 +72,7 @@ export function ImportsView({
         <div className="import-dropzone">
           <label className="upload-panel">
             <strong>{importing ? 'Analizando...' : 'Elegir archivo'}</strong>
-            <span>Acepta txt, csv, xlsx, pdf con texto e imagenes para futura capa OCR.</span>
+            <span>Acepta txt, csv, xlsx, pdf e imágenes (con OCR). Antes de confirmar se revisa que cada dominio reciba correo.</span>
             <input
               type="file"
               accept=".txt,.csv,.xlsx,.pdf,.png,.jpg,.jpeg,.gif,.webp"
@@ -151,6 +151,7 @@ export function ImportsView({
               {[
                 { key: 'todos',     label: `Todos (${importPreview.candidates.length})` },
                 { key: 'approve',   label: `Listos (${importPreview.stats.total_ready})` },
+                { key: 'pending',   label: `Para revisar (${importPreview.candidates.filter(c => c.decision === 'pending').length})` },
                 { key: 'duplicate', label: `Duplicados (${importPreview.stats.total_duplicates})` },
                 { key: 'invalid',   label: `Inválidos (${importPreview.stats.total_invalid})` },
                 { key: 'skip',      label: 'Omitidos' },
@@ -198,7 +199,7 @@ export function ImportsView({
                     <tr
                       key={candidate.id}
                       style={
-                        candidate.decision === 'duplicate'
+                        candidate.decision === 'duplicate' || candidate.decision === 'pending'
                           ? { background: 'var(--amber-bg)' }
                           : candidate.decision === 'invalid'
                           ? { background: 'var(--red-bg)' }
@@ -213,9 +214,10 @@ export function ImportsView({
                           onChange={(event) => onCandidateChange(candidate.id, 'decision', event.target.value)}
                         >
                           <option value="approve">Aprobar</option>
+                          <option value="pending">Revisar (no se importa)</option>
                           <option value="skip">Omitir</option>
                           <option value="duplicate">Duplicado</option>
-                          <option value="invalid">Invalido</option>
+                          <option value="invalid">Inválido</option>
                         </select>
                       </td>
                       <td>
@@ -246,6 +248,32 @@ export function ImportsView({
                           value={candidate.email || ''}
                           onChange={(event) => onCandidateChange(candidate.id, 'email', event.target.value)}
                         />
+                        {candidate.warnings?.length > 0 && (
+                          <div style={{ marginTop: 4, display: 'grid', gap: 3, fontSize: '0.76rem', lineHeight: 1.35, color: 'var(--amber-text)' }}>
+                            {candidate.warnings.map((w) => (
+                              <span key={w}>⚠ {w}</span>
+                            ))}
+                            {candidate.suggested_email && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onCandidateChange(candidate.id, 'email', candidate.suggested_email);
+                                  onCandidateChange(candidate.id, 'warnings', []);
+                                  onCandidateChange(candidate.id, 'suggested_email', null);
+                                  onCandidateChange(candidate.id, 'decision', 'approve');
+                                  onCandidateChange(candidate.id, 'reason', 'Email corregido a mano');
+                                }}
+                                style={{
+                                  justifySelf: 'start', padding: '3px 8px', borderRadius: 6, fontSize: '0.76rem', fontWeight: 700,
+                                  background: 'var(--surface-raised)', border: '1px solid var(--amber-text)', color: 'var(--amber-text)', cursor: 'pointer',
+                                }}
+                                title="Reemplaza el email por la sugerencia y lo marca para importar"
+                              >
+                                Corregir a {candidate.suggested_email}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <select
