@@ -8,7 +8,7 @@ CRM personal de Gabriel Hidalgo para su búsqueda laboral en Oil & Gas / industr
 
 - **Backend**: FastAPI + uvicorn + SQLModel + psycopg3 + APScheduler. Carpeta `backend/`.
 - **Frontend**: React + Vite + TanStack Query. Carpeta `frontend/`.
-- **DB**: Supabase PostgreSQL vía pgBouncer puerto **6543 (transaction mode)**. Migraciones con Alembic (`backend/migrations/versions/`, cadena lineal, última: `0014_job_offers.py`).
+- **DB**: Supabase PostgreSQL vía pgBouncer puerto **6543 (transaction mode)**. Migraciones con Alembic (`backend/migrations/versions/`, cadena lineal, última: `0015_send_rules.py`).
 - **Env vars** en `backend/.env`: `DATABASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `PORT`. dotenv se carga al tope de `server.py`.
 - Correr local: backend `python server.py` dentro de `backend/` (venv activo); frontend `npm run dev` dentro de `frontend/` (puerto 5173).
 
@@ -22,14 +22,15 @@ CRM personal de Gabriel Hidalgo para su búsqueda laboral en Oil & Gas / industr
 **Flujo de trabajo**: se trabaja y commitea en `antigravity-dev`, se pushea (eso despliega el backend en Render). Para que los cambios de frontend se vean en producción hay que **mergear `antigravity-dev` → `main` y pushear main** (eso dispara Vercel). Si el usuario dice "no se ven las actualizaciones", casi siempre es que falta ese merge a main.
 
 Otras advertencias operativas:
-- Render tiene **filesystem efímero**: los CVs subidos se pierden en cada redeploy — hay que re-subirlos desde la UI.
+- Render tiene **filesystem efímero**, pero los CVs NO dependen de él: están en **Supabase Storage** (`modules/supabase_storage.py`, claves `SUPABASE_URL` / `SUPABASE_SERVICE_KEY`) y sobreviven a los redeploys.
+- **Probar en local**: `backend/.env` apunta a la base y al Storage de PRODUCCIÓN. Con `DISABLE_SCHEDULER=1` el backend local no arranca las tareas automáticas (no manda mails), pero las migraciones igual corren contra la base a la que apunte `DATABASE_URL`, y subir/borrar CVs toca el Storage real. Para probar migraciones, usar una base de copia (y sus propias claves de Storage).
 - Nunca romper la cadena de migraciones Alembic (una sola head; los deploys fallan con exit status 3 si hay heads múltiples).
 - Si una ruta FastAPI usa `UploadFile` o `Form`, `python-multipart` debe estar en `requirements.txt`.
-- Seguridad ya implementada: middleware de API key, CORS restringido a Vercel, rate limiting de Gmail (25 jobs/ciclo, sleep 2s).
+- Seguridad ya implementada: middleware de API key, CORS restringido a Vercel.
 
 ## Dominio / lógica de negocio
 
-- **Cola circular de envíos**: tabla `email_jobs`. Tras un envío exitoso se crea un job nuevo al final de la cola. `backfill_missing_email_jobs()` (startup + cada hora) crea jobs pendientes para contactos con `next_action='enviar'` sin job.
+- **Envíos (desde 0015 ya NO hay cola circular)**: tabla `email_jobs`. Las reglas viven en `modules/send_rules.py` (`evaluate_send`, función pura con tests) y se configuran en el cronograma por defecto (`delivery_schedules`): máximo `max_sends_per_contact` mails por contacto (2: el primero y un recordatorio `is_reminder` a los `min_days_between_sends` = 30 días), tope `daily_limit` por día en hora ART (NULL = lo que entra en la ventana), `send_weekdays` (convención **Python, 0 = lunes**; el frontend usa `lib/weekdays.js`, nunca `getDay()`), 1 mail por día por empresa (dominio no público). El worker manda **como mucho 1 mail por corrida** y nunca dos a menos de `interval_minutes`. Llegar al máximo sin respuesta → `status='seguimiento'`, `next_action='revisar_manual'`. Respuesta real (`reply_kind='real'`) → sale de la cola. Auto-respuesta (`reply_kind='auto'`) → sigue en la cola y espera 14 días; si trae otro mail → Revisar. Reanudar / volver a cola → `send_counter_reset_at` (el contador empieza de cero). Rebote permanente → Sacar; temporal → un reintento a los 7 días. Job `bounced` = salió y rebotó (no es fallido). Gmail sin permiso → la cola se PAUSA (no genera `failed`), `gmail_service.auth_check()`, franja roja `GmailBanner`. `backfill_missing_email_jobs()` (startup + cada hora) crea el job que falta respetando estas reglas.
 - **Rubros**: `contacts.industry` (oilgas, industria, generalista, tecnologia). Tabla `sector_defaults` mapea rubro → `template_id` + `cv_file_id`. El preview de email (`get_email_preview()` en `crm_service.py`) cae a sector_defaults si el job no tiene template.
 - **Ciclo de envío**: un ciclo = una pasada completa por todos los contactos con `next_action='enviar'`. `contacts.last_sent_at` marca el envío; `app_settings.cycle_started_at` marca el inicio del ciclo; `_check_and_advance_cycle()` arranca ciclo nuevo cuando no queda nadie sin enviar. Endpoint `GET /cycle`. En el frontend, el filtro "Enviados" de Operaciones usa `last_sent_at >= cycle_started_at`.
 - **Navegación** (Sidebar): Hoy · Operaciones (Bandeja/Pipeline/Agenda) · **Búsquedas** (Resultados / Mis postulaciones) · Contactos · Importaciones · **Configuración** (antes "Envíos"; sub-pestaña "Conexión y CVs") · Asistente IA.
