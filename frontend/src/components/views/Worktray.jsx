@@ -236,7 +236,7 @@ export function Worktray({
 
       {/* ── 3. Stats opcionales (solo modo no-compact) ── */}
       {!compact && (
-        <section className="worktray-stats-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 18 }}>
+        <section className="worktray-stats-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 18 }}>
           <article className="card">
             <span className="eyebrow mb-3 block">Seguimientos</span>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -339,10 +339,11 @@ export function Worktray({
         )}
 
         {/* Tabla + Drawer de historial lado a lado */}
-        <div className="worktray-detail-grid" style={{ display: 'grid', gridTemplateColumns: selectedContact ? '1fr 280px' : '1fr', gap: 12, alignItems: 'start' }}>
+        <div className="worktray-detail-grid" style={{ display: 'grid', gridTemplateColumns: selectedContact ? 'minmax(0, 1fr) 280px' : 'minmax(0, 1fr)', gap: 12, alignItems: 'start', minWidth: 0 }}>
 
           {/* Tabla */}
-          <div className="worktray-table-wrap">
+          {/* minWidth 0 + overflowX: si algo no entra, se desplaza dentro de la tabla, no toda la página */}
+          <div className="worktray-table-wrap" style={{ minWidth: 0, overflowX: 'auto' }}>
           <div style={{ borderRadius: 12, border: '1px solid var(--border-faint)', background: 'var(--surface-raised)', overflow: 'clip' }}>
             <table className="w-full border-collapse" style={{ tableLayout: 'fixed', width: '100%' }}>
               <colgroup>

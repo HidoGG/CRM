@@ -3,8 +3,8 @@ import React from 'react';
 export function Topbar({
   pageTitle,
   refreshData,
-  createMockImport,
   importing,
+  showUpload = true,
   handleFileSelection,
   onNewContact,
 }) {
@@ -27,15 +27,7 @@ export function Topbar({
           Refrescar
         </button>
 
-        <button
-          type="button"
-          onClick={createMockImport}
-          className="ghost-button topbar-btn-secondary"
-          aria-label="Registrar importación manual"
-        >
-          Registrar importación
-        </button>
-
+        {showUpload && (
         <label
           className="ghost-button upload-button inline-flex items-center cursor-pointer"
           aria-label={importing ? 'Analizando archivo…' : 'Subir archivo para importar'}
@@ -49,6 +41,7 @@ export function Topbar({
             aria-hidden="true"
           />
         </label>
+        )}
 
         <button
           type="button"

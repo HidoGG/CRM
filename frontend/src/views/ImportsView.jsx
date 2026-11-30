@@ -9,6 +9,13 @@ const PROVIDER_LABEL = {
   heuristic: 'Heurística local',
 };
 
+// Estados de una importación, en español
+const IMPORT_STATUS_LABEL = {
+  draft: 'Borrador',
+  confirmed: 'Confirmada',
+  mock: 'Prueba',
+};
+
 const filterOptions = ['todos', 'mantener', 'revisar', 'seguimiento', 'prioridad', 'sacar', 'portal'];
 const actionOptions = ['enviar', 'seguir', 'portal', 'descartar', 'revisar_manual'];
 
@@ -50,7 +57,7 @@ export function ImportsView({
         <div className="section-head">
           <div>
             <h2>Importador inteligente</h2>
-            <p>Subi un archivo, revisa la deteccion y confirma solo lo que te sirva.</p>
+            <p>Subí un archivo, revisá la detección y confirmá solo lo que te sirva.</p>
           </div>
           <span className="pill pill-soft">{selectedFile ? selectedFile.name : 'Sin archivo cargado'}</span>
         </div>
@@ -65,13 +72,13 @@ export function ImportsView({
               : 'Sin API de imágenes'}
           </span>
           <span className={`provider-pill ${capabilities.openai_enabled ? 'is-ready' : ''}`}>
-            Clasificacion: {capabilities.openai_enabled ? 'OpenAI + heuristica' : 'Heuristica local'}
+            Clasificación: {capabilities.openai_enabled ? 'OpenAI + heurística' : 'Heurística local'}
           </span>
         </div>
 
         <div className="import-dropzone">
           <label className="upload-panel">
-            <strong>{importing ? 'Analizando...' : 'Elegir archivo'}</strong>
+            <strong>{importing ? 'Analizando…' : 'Elegir archivo'}</strong>
             <span>Acepta txt, csv, xlsx, pdf e imágenes (con OCR). Antes de confirmar se revisa que cada dominio reciba correo.</span>
             <input
               type="file"
@@ -104,7 +111,7 @@ export function ImportsView({
                 <strong style={{ color: importPreview.stats.total_invalid > 0 ? 'var(--red-text)' : undefined }}>
                   {importPreview.stats.total_invalid}
                 </strong>
-                <span>invalidos</span>
+                <span>inválidos</span>
               </div>
             </div>
 
@@ -181,13 +188,13 @@ export function ImportsView({
               <table>
                 <thead>
                   <tr>
-                    <th>Decision</th>
+                    <th>Decisión</th>
                     <th>Contacto</th>
                     <th>Empresa</th>
                     <th>Rubro</th>
                     <th>Email</th>
                     <th>Estado</th>
-                    <th>Accion</th>
+                    <th>Acción</th>
                     <th>Sugerencia</th>
                     <th>Motivo</th>
                   </tr>
@@ -366,7 +373,7 @@ export function ImportsView({
                 Descartar preview
               </button>
               <button type="button" className="primary-button" onClick={handleConfirm} disabled={confirming}>
-                {confirming ? 'Confirmando...' : 'Confirmar importacion'}
+                {confirming ? 'Confirmando…' : 'Confirmar importación'}
               </button>
             </div>
           </div>
@@ -377,7 +384,7 @@ export function ImportsView({
         <div className="section-head">
           <div>
             <h2>Importaciones</h2>
-            <p>Historial de previews y confirmaciones generadas desde la app.</p>
+            <p>Historial de archivos analizados y de importaciones confirmadas.</p>
           </div>
         </div>
         <div className="table-shell imports-history-shell">
@@ -397,14 +404,14 @@ export function ImportsView({
                     <td style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.filename}>
                       {item.filename}
                     </td>
-                    <td>{item.status}</td>
+                    <td>{IMPORT_STATUS_LABEL[item.status] || item.status}</td>
                     <td>{item.total_contacts}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>{formatDate(item.created_at)}</td>
                   </tr>
                 ))
               ) : (
                 <tr className="empty-row">
-                  <td colSpan="4">Todavia no hay importaciones registradas.</td>
+                  <td colSpan="4">Todavía no hay importaciones registradas.</td>
                 </tr>
               )}
             </tbody>

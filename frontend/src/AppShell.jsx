@@ -134,27 +134,9 @@ function AuthenticatedApp({ theme, toggleTheme }) {
   const refresh = useRefresh();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  // ── Alerta de re-autorización de Gmail ──
+  // ── Estado de Gmail: lo muestra la franja roja GmailBanner (sin ventana emergente) ──
   const gmailStatusQuery = useGmailStatus();
   const gmailStatus = gmailStatusQuery.data;
-  const [gmailReauthDismissed, setGmailReauthDismissed] = useState(
-    () => sessionStorage.getItem('gmail-reauth-dismissed') === '1'
-  );
-  // Antes solo se disparaba con needs_reauth (caso puntual: rotación de
-  // CRM_API_KEY). El caso mas frecuente es que el token se venza o Google lo
-  // revoque solo (las apps en modo "Prueba" duran 7 días) y ahí
-  // needs_reauth queda en false — authorized:false ya cubre ambos casos.
-  // isPlaceholderData evita un falso positivo: el placeholder de
-  // useGmailStatus arranca con authorized:false hasta que responde el
-  // backend, y no queremos mostrar el modal en ese instante inicial.
-  const showGmailReauth =
-    !gmailReauthDismissed &&
-    !gmailStatusQuery.isPlaceholderData &&
-    gmailStatus?.authorized === false;
-  function dismissGmailReauth() {
-    sessionStorage.setItem('gmail-reauth-dismissed', '1');
-    setGmailReauthDismissed(true);
-  }
 
   const activeView = pathToViewId(location.pathname);
   const setActiveView = (viewId) => navigate(VIEW_ROUTES[viewId] || '/');
@@ -396,28 +378,6 @@ function AuthenticatedApp({ theme, toggleTheme }) {
     await refresh('jobs');
   }
 
-  async function createMockImport() {
-    try {
-      const payload = {
-        filename: `importacion_manual_${new Date().toISOString().slice(0, 10)}.csv`,
-        source: 'ui',
-        total_contacts: contacts.length,
-        notes: 'Corrida de prueba creada desde el panel local.',
-      };
-      const response = await apiFetch(`${API_BASE}/imports/mock`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!response.ok) throw new Error('No se pudo registrar la importacion');
-      setStatusMessage('Importacion mock registrada en historial.');
-      await refresh();
-      navigate('/importaciones');
-    } catch (error) {
-      reportError(error, 'Error al registrar la importación.');
-    }
-  }
-
   async function handleFileSelection(event) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -618,65 +578,6 @@ function AuthenticatedApp({ theme, toggleTheme }) {
         </div>
       )}
 
-      {/* ── Modal: Gmail no está autorizado (token vencido/revocado o rotación de CRM_API_KEY) ── */}
-      {showGmailReauth && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          style={{ background: 'rgba(0,0,0,0.65)' }}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Gmail necesita re-autorización"
-        >
-          <div
-            className="rounded-2xl px-8 py-7 flex flex-col gap-5 max-w-sm w-full mx-4"
-            style={{
-              background: 'var(--surface-raised)',
-              border: '1px solid var(--amber-text)',
-              boxShadow: 'var(--shadow-md)',
-            }}
-          >
-            <div className="flex items-start gap-3">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--amber-text)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true">
-                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-                <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
-              </svg>
-              <div>
-                <p className="font-bold text-base" style={{ color: 'var(--text-primary)' }}>
-                  Gmail necesita re-autorización
-                </p>
-                <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-                  {gmailStatus?.reason || 'Tu sesión de Gmail venció. Los envíos automáticos y la detección de respuestas están pausados hasta que vuelvas a conectar tu cuenta.'}
-                </p>
-              </div>
-            </div>
-            <div className="flex gap-2 justify-end">
-              <button
-                type="button"
-                onClick={dismissGmailReauth}
-                style={{
-                  padding: '8px 16px', borderRadius: 8, fontSize: '0.85rem', fontWeight: 500,
-                  background: 'transparent', border: '1px solid var(--border)',
-                  color: 'var(--text-secondary)', cursor: 'pointer',
-                }}
-              >
-                Cerrar
-              </button>
-              <button
-                type="button"
-                onClick={() => { setActiveView('envios'); dismissGmailReauth(); }}
-                style={{
-                  padding: '8px 16px', borderRadius: 8, fontSize: '0.85rem', fontWeight: 700,
-                  background: 'var(--amber-bg)', border: '1px solid var(--amber-text)',
-                  color: 'var(--amber-text)', cursor: 'pointer',
-                }}
-              >
-                Ir a Configuración y re-autorizar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       <Sidebar
         activeView={activeView}
         setActiveView={setActiveView}
@@ -726,8 +627,8 @@ function AuthenticatedApp({ theme, toggleTheme }) {
         <Topbar
           pageTitle={pageTitle}
           refreshData={() => refresh()}
-          createMockImport={createMockImport}
           importing={importing}
+          showUpload={activeView === 'contactos' || activeView === 'importaciones'}
           handleFileSelection={handleFileSelection}
           onNewContact={() => setShowNewContact(true)}
         />
