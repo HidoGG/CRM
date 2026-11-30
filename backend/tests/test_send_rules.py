@@ -132,3 +132,26 @@ def test_dia_habil_respeta_dias_configurados(monkeypatch):
     send_rules.set_cached_rules(SendRules(weekdays=frozenset({0})))
     assert _is_sending_day(lunes)
     assert not _is_sending_day(lunes + timedelta(days=1))
+
+
+def test_estimacion_de_horarios_respeta_ritmo_ventana_y_tope(monkeypatch):
+    from modules import crm_service
+    from modules.crm_service import ART_TZ, estimate_send_times
+    monkeypatch.setattr(crm_service, "_get_holidays", lambda year: set())
+    rules = SendRules(interval_minutes=20, start_hour=8, end_hour=17, daily_limit=3)
+    send_rules.set_cached_rules(rules)
+    now = datetime(2026, 12, 1, 9, 0, tzinfo=ART_TZ).astimezone(timezone.utc)  # martes 9:00
+    pending = [{"id": i, "scheduled_at": now - timedelta(hours=1)} for i in range(1, 6)]
+    est = estimate_send_times(pending, rules, sent_today=1, last_sent=now - timedelta(minutes=5), now=now)
+    art = {k: v.astimezone(ART_TZ) for k, v in est.items()}
+    # Último envío 8:55 → el próximo no antes de 9:15; después cada 20 min.
+    assert (art[1].hour, art[1].minute) == (9, 15)
+    assert (art[2].hour, art[2].minute) == (9, 35)
+    # Tope 3/día (ya salió 1 hoy): el 3.º pasa al día siguiente a las 8:00.
+    assert art[3].day == 2 and (art[3].hour, art[3].minute) == (8, 0)
+    # El miércoles entran 3: los envíos 3, 4 y 5 (8:00, 8:20, 8:40).
+    assert art[5].day == 2 and (art[5].hour, art[5].minute) == (8, 40)
+    # Un 6.º ya pasaría al jueves.
+    more = estimate_send_times(pending + [{"id": 6, "scheduled_at": now}], rules,
+                               sent_today=1, last_sent=now - timedelta(minutes=5), now=now)
+    assert more[6].astimezone(ART_TZ).day == 3

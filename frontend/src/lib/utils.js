@@ -87,7 +87,34 @@ export function formatDate(value) {
   return new Date(value).toLocaleString('es-AR');
 }
 
-export function formatFollowUpLabel(value, scheduledAtIso) {
+// Fecha y hora siempre en hora argentina y en 24 h ("02/12 08:40 hs").
+const ART_TZ = 'America/Argentina/Buenos_Aires';
+const ART_TIME = new Intl.DateTimeFormat('es-AR', { timeZone: ART_TZ, hour: '2-digit', minute: '2-digit', hour12: false });
+const ART_DATE = new Intl.DateTimeFormat('es-AR', { timeZone: ART_TZ, day: '2-digit', month: '2-digit' });
+const ART_DAY = new Intl.DateTimeFormat('es-AR', { timeZone: ART_TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+
+export function formatTimeART(iso) {
+  return iso ? ART_TIME.format(new Date(iso)) : '—';
+}
+
+export function formatDateTimeART(iso) {
+  return iso ? `${ART_DATE.format(new Date(iso))} ${ART_TIME.format(new Date(iso))} hs` : '—';
+}
+
+// "≈ hoy 10:40 hs", "≈ mañana 08:20 hs" o "≈ 05/12 08:00 hs": hora estimada real
+// de envío (backend: estimate_send_times). Es aproximada: por eso el "≈".
+export function formatEstimatedSend(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  const today = ART_DAY.format(new Date());
+  const tomorrow = ART_DAY.format(new Date(Date.now() + 86_400_000));
+  const day = ART_DAY.format(d);
+  const when = day === today ? 'hoy' : day === tomorrow ? 'mañana' : ART_DATE.format(d);
+  return `≈ ${when} ${ART_TIME.format(d)} hs`;
+}
+
+export function formatFollowUpLabel(value, scheduledAtIso, estimatedIso) {
+  if (estimatedIso) return `Envío ${formatEstimatedSend(estimatedIso)}`;
   if (!value) return 'Sin fecha';
   const dateValue = new Date(`${value}T00:00:00`);
   const datePart = dateValue.toLocaleDateString('es-AR');

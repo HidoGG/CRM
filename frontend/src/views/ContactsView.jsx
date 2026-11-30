@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { capitalize, prettifyAction } from '../lib/utils';
 import { ConfirmModal, PromptModal } from '../components/ConfirmModal';
+import { API_BASE, apiFetch } from '../lib/api';
+import { useRefresh } from '../lib/queries';
 import { ContactForm } from '../components/ContactForm';
 import { SectorBadge, SECTORS, getSectorLabel } from '../components/SectorBadge';
 
@@ -58,6 +60,9 @@ function buildSearchText(c) {
 export function ContactsView({ contacts, allContacts, activeFilter, onFilterChange, form, onFormChange, onSubmit, onReset, saving, onDelete, onUpdate }) {
   const [activeTab, setActiveTab]     = useState('lista');
   const [confirmId, setConfirmId]     = useState(null);
+  const [altContact, setAltContact]   = useState(null);
+  const [altMessage, setAltMessage]   = useState('');
+  const refresh = useRefresh();
   const [editContact, setEditContact] = useState(null);
   const [editForm, setEditForm]       = useState({});
   const [editSaving, setEditSaving]   = useState(false);
@@ -92,6 +97,24 @@ export function ContactsView({ contacts, allContacts, activeFilter, onFilterChan
       setPauseError(e.message || 'No se pudo pausar el contacto.');
     } finally {
       setPauseSaving(false);
+    }
+  }
+
+  async function applyAlternative() {
+    const contact = altContact;
+    setAltContact(null);
+    setAltMessage('');
+    try {
+      const res = await apiFetch(`${API_BASE}/contacts/${contact.id}/use-alternative-email`, { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAltMessage(body.detail || 'No se pudo cambiar el mail.');
+        return;
+      }
+      setAltMessage(`✓ Ahora se usa ${body.email}. Vuelve a la cola desde cero.`);
+      await refresh('contacts');
+    } catch (e) {
+      setAltMessage(`No se pudo conectar con el servidor: ${e.message}`);
     }
   }
 
@@ -187,6 +210,24 @@ export function ContactsView({ contacts, allContacts, activeFilter, onFilterChan
 
   return (
     <section className="grid gap-5">
+      <ConfirmModal
+        open={altContact !== null}
+        title="Usar el mail alternativo"
+        message={altContact
+          ? `Se va a escribir a ${altContact.alternative_email} en lugar de ${altContact.email}. `
+            + 'El contacto vuelve a la cola desde cero: le llega un mail y, si no responde, un recordatorio a los 30 días. '
+            + 'La dirección anterior queda guardada como alternativa.'
+          : ''}
+        confirmLabel="Usar este mail"
+        onConfirm={applyAlternative}
+        onCancel={() => setAltContact(null)}
+      />
+      {altMessage && (
+        <p role="status" style={{ margin: 0, fontSize: '0.87rem', color: altMessage.startsWith('✓') ? 'var(--green-text)' : 'var(--red-text)' }}>
+          {altMessage}
+        </p>
+      )}
+
       <ConfirmModal
         open={confirmId !== null}
         title="Eliminar contacto"
@@ -591,6 +632,17 @@ export function ContactsView({ contacts, allContacts, activeFilter, onFilterChan
                                 aria-label={`Pausar contacto ${contact.name || contact.email}`}
                               >
                                 Pausar
+                              </button>
+                            )}
+                            {contact.alternative_email && (
+                              <button
+                                type="button"
+                                onClick={() => setAltContact(contact)}
+                                style={{ color: 'var(--blue)', fontSize: '0.78rem', fontWeight: 600, background: 'none', border: 'none', cursor: 'pointer', padding: 0, whiteSpace: 'nowrap' }}
+                                aria-label={`Usar el mail alternativo ${contact.alternative_email} para ${contact.name || contact.email}`}
+                                title={`Escribir a ${contact.alternative_email} en lugar de ${contact.email}`}
+                              >
+                                Usar mail alternativo
                               </button>
                             )}
                             <button
