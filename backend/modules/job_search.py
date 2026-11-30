@@ -38,12 +38,39 @@ _MODEL_NAME = os.getenv("JOB_SEARCH_GEMINI_MODEL") or os.getenv("CAREER_GEMINI_M
 # Una sola búsqueda a la vez (evita doble click → doble costo).
 _search_lock = threading.Lock()
 
-CV_OPTIONS = [
-    "CV Petróleo y Gas / Pulling / Torre",
-    "CV Automatización e Instrumentación Industrial",
-    "CV Mantenimiento Industrial / Hidráulica",
-    "CV Operaciones Generales / HSE / Logística",
-]
+# El "CV sugerido" sale de los CVs REALES subidos en Configuración (tabla
+# cv_files). Antes era una lista fija con nombres que no existían.
+def _cv_catalog(db) -> list[dict]:
+    rows = db.execute(text(
+        "SELECT id, original_name, comment FROM cv_files ORDER BY id"
+    )).fetchall()
+    return [{"id": int(r[0]), "original_name": r[1], "comment": r[2] or ""} for r in rows]
+
+
+def _cv_catalog_text(cvs: list[dict]) -> str:
+    if not cvs:
+        return "CVS DISPONIBLES: ninguno (devolvé null en cv_id)."
+    lines = [f'- id {c["id"]}: {c["original_name"]}' + (f' — {c["comment"]}' if c["comment"] else "")
+             for c in cvs]
+    return ("CVS DISPONIBLES (elegí el id del que mejor encaja con cada aviso; si ninguno "
+            "encaja, null):\n" + "\n".join(lines))
+
+
+def _pick_cv(item: dict, cvs: list[dict]) -> tuple[int | None, str | None]:
+    """Valida el CV que eligió la IA: solo vale un id (o nombre) de la lista real."""
+    by_id = {c["id"]: c for c in cvs}
+    raw = item.get("cv_id")
+    try:
+        cv_id = int(raw) if raw is not None and str(raw).strip() != "" else None
+    except (TypeError, ValueError):
+        cv_id = None
+    if cv_id in by_id:
+        return cv_id, by_id[cv_id]["original_name"]
+    name = str(item.get("cv_recomendado") or "").strip().lower()
+    for c in cvs:
+        if name and c["original_name"].lower() == name:
+            return c["id"], c["original_name"]
+    return None, None
 
 _EVAL_PROMPT = """Sos un reclutador experto en Oil & Gas e industria de la Patagonia argentina.
 Te paso resultados de búsquedas de Google con ofertas laborales. Tu tarea: EVALUAR cada oferta para
@@ -97,7 +124,7 @@ Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofert
     "cumple": ["requisito clave que cumple", "..."],
     "no_cumple": ["requisito clave que NO cumple", "..."],
     "razon": "1 línea",
-    "cv_recomendado": uno de: """ + json.dumps(CV_OPTIONS, ensure_ascii=False) + """,
+    "cv_id": el número de id de uno de los CVS DISPONIBLES (los recibís al final del mensaje), o null,
     "resumen_aviso": "2-5 líneas con lo que pide el aviso (tareas, requisitos, régimen)"
   }
 ]
@@ -307,7 +334,8 @@ def _as_lines(value) -> str:
     return str(value or "").strip()
 
 
-def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] | None = None) -> dict | None:
+def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] | None = None,
+                 cvs: list[dict] | None = None) -> dict | None:
     title = str(item.get("puesto") or "").strip()
     if not title:
         return None
@@ -324,7 +352,7 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
     key = url_key(url)
     if url and not key:
         url = None
-    cv = str(item.get("cv_recomendado") or "").strip()
+    cv_id, cv_name = _pick_cv(item, cvs or [])
     return {
         "title": title[:300],
         "company": (str(item.get("empresa") or "").strip() or "Confidencial")[:200],
@@ -338,7 +366,8 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
         "meets": _as_lines(item.get("cumple"))[:2000],
         "gaps": _as_lines(item.get("no_cumple"))[:2000],
         "reason": str(item.get("razon") or "").strip()[:500],
-        "cv_recommended": cv if cv in CV_OPTIONS else None,
+        "cv_recommended": cv_name,
+        "cv_file_id": cv_id,
         "aviso_summary": str(item.get("resumen_aviso") or "").strip()[:3000],
         "url_verified": bool(key and _is_specific_page(url) and unquote(key) in verified_keys),
     }
@@ -416,12 +445,12 @@ async def _search_topic(topic: str, known_hint: str) -> tuple[str, list[str]]:
 
 
 # Paso 2 — evaluación con el perfil completo (sin buscador): solo puede usar lo encontrado.
-async def _evaluate(results_text: str) -> list[dict]:
+async def _evaluate(results_text: str, cvs: list[dict]) -> list[dict]:
     from google.genai import types
 
     resp = await _client().aio.models.generate_content(
         model=_MODEL_NAME,
-        contents="RESULTADOS DE BÚSQUEDA:\n\n" + results_text,
+        contents="RESULTADOS DE BÚSQUEDA:\n\n" + results_text + "\n\n---\n\n" + _cv_catalog_text(cvs),
         config=types.GenerateContentConfig(
             system_instruction=_EVAL_PROMPT,
             temperature=0.2,
@@ -447,6 +476,7 @@ async def run_search() -> dict:
     try:
         with Session(engine) as db:
             hint = _known_offers_hint(db)
+            cvs = _cv_catalog(db)
 
         # Paso 1: búsquedas en paralelo (cada una con su reintento)
         results = await asyncio.gather(*(_search_topic(t, hint) for t in _SEARCH_TOPICS))
@@ -468,7 +498,7 @@ async def run_search() -> dict:
         verified_keys = {k for k in (_url_key_loose(u) for u in sources) if k}
 
         # Paso 2: evaluación A–F con el perfil
-        items = await _evaluate(results_text)
+        items = await _evaluate(results_text, cvs)
 
         found = len(items)
         low_score = other_zone = known = broken_links = 0
@@ -477,7 +507,7 @@ async def run_search() -> dict:
 
         candidates: list[dict] = []
         for item in items:
-            offer = _clean_offer(item, verified_keys, redirects)
+            offer = _clean_offer(item, verified_keys, redirects, cvs)
             if not offer:
                 continue
             if offer["score"] in {"D", "F"}:
@@ -516,10 +546,12 @@ async def run_search() -> dict:
                     text("""
                         INSERT INTO job_offers (title, company, location, source, url, url_key, dedupe_key,
                                                 posted_text, score, meets, gaps, reason, cv_recommended,
+                                                cv_file_id,
                                                 aviso_summary, url_verified, status, search_run_at,
                                                 created_at, updated_at)
                         VALUES (:title, :company, :location, :source, :url, :url_key, :dkey,
                                 :posted_text, :score, :meets, :gaps, :reason, :cv_recommended,
+                                :cv_file_id,
                                 :aviso_summary, :url_verified, 'result', :run_at, :run_at, :run_at)
                         ON CONFLICT DO NOTHING
                         RETURNING id

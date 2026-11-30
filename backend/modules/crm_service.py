@@ -1431,8 +1431,19 @@ _IMPORT_COLS = (
 
 _CANDIDATE_COLS = (
     "id, import_id, email, name, company, title, status, next_action, suggested_message, "
-    "source, notes, raw_text, decision, reason, created_at"
+    "source, notes, raw_text, decision, reason, suggested_email, warnings_json, created_at"
 )
+
+
+def _candidate_dict(row) -> dict:
+    """Fila de import_candidates → dict, con `warnings` ya decodificado."""
+    d = row_to_dict(row)
+    raw = d.pop("warnings_json", None)
+    try:
+        d["warnings"] = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        d["warnings"] = []
+    return d
 
 
 def get_imports(limit: int = 50, offset: int = 0) -> list[dict]:
@@ -1457,7 +1468,7 @@ def get_import_detail(import_id: int) -> dict:
             {"import_id": import_id},
         ).fetchall()
     payload = row_to_dict(batch)
-    payload["candidates"] = [row_to_dict(row) for row in candidates]
+    payload["candidates"] = [_candidate_dict(row) for row in candidates]
     return payload
 
 
@@ -1516,6 +1527,19 @@ def preview_import(filename: str, mime_type: str, raw_bytes: bytes, source: str)
         }
         prepared = prepare_candidates(extraction, existing_emails)
         prepared, classification_provider = classify_candidates(prepared, capabilities=extraction["capabilities"])
+        # Validar dominios antes de confirmar: el OCR inventa dominios
+        # (hallburton.com, gmai.com…) y esos contactos después rebotan.
+        from modules.email_validation import validate_candidates
+        known_domains = {
+            r[0]: int(r[1]) for r in session.execute(text("""
+                SELECT lower(split_part(email, '@', 2)), COUNT(*) FROM contacts
+                WHERE bounced_at IS NULL AND email LIKE '%@%' GROUP BY 1
+            """)).fetchall() if r[0]
+        }
+        try:
+            prepared = validate_candidates(prepared, known_domains, existing_emails)
+        except Exception as exc:  # la validación nunca debe impedir importar
+            print(f"[import] No se pudo validar dominios: {exc}")
         totals = summarize_candidates(prepared)
         now = now_utc()
         result = session.execute(
@@ -1544,11 +1568,11 @@ def preview_import(filename: str, mime_type: str, raw_bytes: bytes, source: str)
                 text("""
                     INSERT INTO import_candidates (
                         import_id, email, name, company, title, status, next_action, suggested_message,
-                        source, notes, raw_text, decision, reason, created_at
+                        source, notes, raw_text, decision, reason, suggested_email, warnings_json, created_at
                     )
                     VALUES (
                         :import_id, :email, :name, :company, :title, :status, :next_action, :suggested_message,
-                        :source, :notes, :raw_text, :decision, :reason, :created_at
+                        :source, :notes, :raw_text, :decision, :reason, :suggested_email, :warnings_json, :created_at
                     )
                 """),
                 {
@@ -1565,6 +1589,8 @@ def preview_import(filename: str, mime_type: str, raw_bytes: bytes, source: str)
                     "raw_text": candidate["raw_text"],
                     "decision": candidate["decision"],
                     "reason": candidate["reason"],
+                    "suggested_email": candidate.get("suggested_email"),
+                    "warnings_json": json.dumps(candidate.get("warnings") or [], ensure_ascii=False),
                     "created_at": now,
                 },
             )
@@ -1599,7 +1625,7 @@ def preview_import(filename: str, mime_type: str, raw_bytes: bytes, source: str)
         # (se persiste recién al confirmar la importación)
         candidate_dicts = []
         for row in candidates:
-            d = row_to_dict(row)
+            d = _candidate_dict(row)
             d["industry"] = industry_service.resolve_industry(session, d.get("company"), persist=False)
             candidate_dicts.append(d)
 

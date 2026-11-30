@@ -58,3 +58,6 @@ requests>=2.31.0
 # Linting, formato y tests (dev)
 ruff>=0.4.0
 pytest>=8.0.0
+
+# Validación de dominios de email en el importador (registros MX)
+dnspython>=2.6.0
