@@ -716,11 +716,13 @@ def get_contacts(limit: int = 500, offset: int = 0) -> list[dict]:
     with get_session() as session:
         rows = session.execute(
             text(f"""
-                SELECT {_CONTACT_COLS}, ej.scheduled_at AS next_job_scheduled_at,
-                       ej.id AS next_job_id
+                SELECT {_CONTACT_COLS}, ej.job_scheduled_at AS next_job_scheduled_at,
+                       ej.job_id AS next_job_id
                 FROM contacts c
                 LEFT JOIN LATERAL (
-                    SELECT id, scheduled_at FROM email_jobs
+                    -- alias propios: _CONTACT_COLS usa "id" sin prefijo y un
+                    -- segundo "id" acá lo vuelve ambiguo (error de la base)
+                    SELECT id AS job_id, scheduled_at AS job_scheduled_at FROM email_jobs
                     WHERE contact_id = c.id AND status = 'pending'
                     ORDER BY scheduled_at ASC LIMIT 1
                 ) ej ON true
