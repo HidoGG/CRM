@@ -300,6 +300,14 @@ def update_contact(contact_id: int, payload: schemas.ContactUpdate):
         raise HTTPException(status_code=exc.status.value, detail=exc.message)
 
 
+@app.post("/contacts/{contact_id}/use-alternative-email")
+def use_alternative_email(contact_id: int):
+    try:
+        return crm_service.use_alternative_email(contact_id)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status.value, detail=exc.message)
+
+
 @app.post("/contacts/{contact_id}/reply-seen")
 def mark_reply_seen(contact_id: int):
     try:
@@ -346,6 +354,12 @@ def get_email_preview(contact_id: int):
 @app.get("/summary")
 def summary():
     return crm_service.get_summary()
+
+
+@app.get("/metrics")
+def metrics():
+    """Métricas únicas de envío (total e hoy): las usan Hoy, Estadísticas y el menú."""
+    return crm_service.get_metrics()
 
 
 @app.get("/reporting/overview")

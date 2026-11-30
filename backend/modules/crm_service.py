@@ -709,13 +709,18 @@ _CONTACT_COLS = (
 
 
 def get_contacts(limit: int = 500, offset: int = 0) -> list[dict]:
+    """Contactos con su próximo envío: next_job_scheduled_at ("no antes de") y
+    next_job_estimated_at (hora estimada real según el ritmo de envío)."""
+    from modules import send_rules
+
     with get_session() as session:
         rows = session.execute(
             text(f"""
-                SELECT {_CONTACT_COLS}, ej.scheduled_at AS next_job_scheduled_at
+                SELECT {_CONTACT_COLS}, ej.scheduled_at AS next_job_scheduled_at,
+                       ej.id AS next_job_id
                 FROM contacts c
                 LEFT JOIN LATERAL (
-                    SELECT scheduled_at FROM email_jobs
+                    SELECT id, scheduled_at FROM email_jobs
                     WHERE contact_id = c.id AND status = 'pending'
                     ORDER BY scheduled_at ASC LIMIT 1
                 ) ej ON true
@@ -723,7 +728,26 @@ def get_contacts(limit: int = 500, offset: int = 0) -> list[dict]:
             """),
             {"limit": limit, "offset": offset},
         ).fetchall()
-    return [row_to_dict(row) for row in rows]
+        contacts = [row_to_dict(row) for row in rows]
+        estimates: dict = {}
+        if any(c.get("next_job_id") for c in contacts):
+            try:
+                pending = [row_to_dict(r) for r in session.execute(text("""
+                    SELECT id, scheduled_at FROM email_jobs
+                    WHERE status IN ('pending', 'processing')
+                    ORDER BY scheduled_at ASC, id ASC
+                """)).fetchall()]
+                rules = send_rules.load_rules(session)
+                sent_today, last_sent = session.execute(text(
+                    "SELECT COUNT(*), MAX(sent_at) FROM email_jobs WHERE sent_at >= :t0"
+                ), {"t0": _today_start_utc()}).fetchone()
+                estimates = estimate_send_times(pending, rules, int(sent_today or 0), last_sent, now_utc())
+            except Exception as exc:  # la estimación nunca debe romper el listado
+                print(f"[contacts] No se pudo estimar horarios: {exc}")
+    for c in contacts:
+        est = estimates.get(c.pop("next_job_id", None))
+        c["next_job_estimated_at"] = est.isoformat() if est else None
+    return contacts
 
 
 def delete_contact(contact_id: int) -> dict:
@@ -740,6 +764,76 @@ def delete_contact(contact_id: int) -> dict:
         ).scalar()
         session.execute(text("DELETE FROM contacts WHERE id = :id"), {"id": contact_id})
     return {"deleted": contact_id, "cancelled_jobs": int(pending_jobs or 0)}
+
+
+def _pct(a: int, b: int) -> int | None:
+    return round(100 * a / b) if b else None
+
+
+def calcular_metricas(session, since: datetime | None = None) -> dict:
+    """ÚNICA fuente de las métricas de envío (Hoy, Estadísticas, menú).
+
+    since=None → histórico total; since=medianoche ART → solo hoy.
+    - enviados: mails que salieron de verdad (status sent o bounced).
+    - rebotados: de esos, los que rebotaron. entregados = enviados − rebotados.
+    - fallidos: nunca salieron (error al enviar). No cuentan como enviados.
+    - contactados: personas distintas que recibieron al menos un mail.
+    - respuestas: personas que contestaron DE VERDAD (sin auto-respuestas).
+    - autorespuestas: "fuera de oficina", licencias, etc. (dato aparte).
+    - sin_ver: respuestas reales todavía no marcadas como vistas (siempre total).
+    """
+    t0 = since or datetime(1970, 1, 1, tzinfo=timezone.utc)
+    j = session.execute(text("""
+        SELECT
+          COUNT(*) FILTER (WHERE sent_at >= :t0 AND status IN ('sent', 'bounced'))  AS enviados,
+          COUNT(*) FILTER (WHERE sent_at >= :t0 AND status = 'bounced')             AS rebotados,
+          COUNT(*) FILTER (WHERE status = 'failed'
+                           AND COALESCE(scheduled_at, created_at) >= :t0)           AS fallidos,
+          COUNT(DISTINCT contact_id) FILTER (WHERE sent_at >= :t0
+                           AND status IN ('sent', 'bounced'))                       AS contactados
+        FROM email_jobs
+    """), {"t0": t0}).fetchone()
+    en_cola = session.execute(text("""
+        SELECT COUNT(*) FROM email_jobs
+        WHERE status IN ('pending', 'processing')
+          AND (CAST(:hoy AS BOOLEAN) IS FALSE OR scheduled_at < :t1)
+    """), {"hoy": since is not None, "t1": (since or now_utc()) + timedelta(days=1)}).scalar()
+    c = session.execute(text("""
+        SELECT
+          COUNT(*) FILTER (WHERE replied_at >= :t0 AND reply_kind = 'real')          AS respuestas,
+          COUNT(*) FILTER (WHERE replied_at >= :t0 AND reply_kind = 'auto')          AS autorespuestas,
+          COUNT(*) FILTER (WHERE bounced_at >= :t0)                                  AS contactos_rebotados,
+          COUNT(*) FILTER (WHERE replied_at IS NOT NULL AND reply_kind = 'real'
+                           AND reply_seen_at IS NULL)                                AS sin_ver
+        FROM contacts
+    """), {"t0": t0}).fetchone()
+    enviados, rebotados, fallidos, contactados = (int(x or 0) for x in j)
+    respuestas, autorespuestas, contactos_rebotados, sin_ver = (int(x or 0) for x in c)
+    entregados = max(0, enviados - rebotados)
+    return {
+        "periodo": "hoy" if since else "total",
+        "enviados": enviados,
+        "entregados": entregados,
+        "rebotados": rebotados,
+        "fallidos": fallidos,
+        "en_cola": int(en_cola or 0),
+        "contactados": contactados,
+        "respuestas": respuestas,
+        "autorespuestas": autorespuestas,
+        "contactos_rebotados": contactos_rebotados,
+        "sin_ver": sin_ver,
+        "tasa_entrega": _pct(entregados, enviados),
+        "tasa_rebote": _pct(rebotados, enviados),
+        "tasa_respuesta": _pct(respuestas, contactados),
+    }
+
+
+def get_metrics() -> dict:
+    with get_session() as session:
+        return {
+            "total": calcular_metricas(session),
+            "hoy": calcular_metricas(session, since=_today_start_utc()),
+        }
 
 
 def get_summary() -> dict:
@@ -761,7 +855,9 @@ def get_summary() -> dict:
         confirmed_imports = session.execute(text(
             "SELECT COUNT(*) FROM imports WHERE status = 'confirmed'"
         )).fetchone()[0]
+        metrics = calcular_metricas(session)
     return {
+        "metrics": metrics,
         "total_contacts": int(total_contacts),
         "total_companies": int(total_companies),
         "priority_contacts": int(priority_contacts),
@@ -1018,6 +1114,72 @@ def update_contact(contact_id: int, payload: dict) -> dict:
             {"id": contact_id},
         ).fetchone()
     return {**row_to_dict(updated), "cancelled_jobs": cancelled_jobs}
+
+
+def use_alternative_email(contact_id: int) -> dict:
+    """Pasa a usar el mail alternativo que trajo una auto-respuesta
+    ("ya no trabajo acá, escribile a …") o que se cargó a mano.
+
+    Intercambia email ↔ alternative_email (la dirección vieja queda guardada
+    como alternativa), limpia rebote y auto-respuesta, vuelve a la cola y
+    reinicia el contador: la dirección nueva nunca recibió nada.
+    """
+    with get_session() as session:
+        row = session.execute(
+            text("SELECT id, email, alternative_email FROM contacts WHERE id = :id"),
+            {"id": contact_id},
+        ).fetchone()
+        if row is None:
+            raise ServiceError("Contacto no encontrado.", HTTPStatus.NOT_FOUND)
+        current = row_to_dict(row)
+        new_email = normalize_email(current.get("alternative_email"))
+        if not new_email or not VALID_EMAIL_RE.fullmatch(new_email):
+            raise ServiceError("Este contacto no tiene un mail alternativo válido.",
+                               HTTPStatus.UNPROCESSABLE_ENTITY)
+        if new_email == (current.get("email") or "").lower():
+            raise ServiceError("El mail alternativo es igual al actual.", HTTPStatus.UNPROCESSABLE_ENTITY)
+        duplicate = session.execute(
+            text("SELECT id, name, company FROM contacts WHERE lower(email) = :e AND id <> :id"),
+            {"e": new_email, "id": contact_id},
+        ).fetchone()
+        if duplicate is not None:
+            d = row_to_dict(duplicate)
+            who = d.get("name") or d.get("company") or f"#{d['id']}"
+            raise ServiceError(
+                f"{new_email} ya está cargado en otro contacto ({who}). No se cambió nada.",
+                HTTPStatus.CONFLICT,
+            )
+
+        now = now_utc()
+        session.execute(text("""
+            UPDATE contacts
+            SET email = :new_email, alternative_email = :old_email,
+                bounced_at = NULL, bounce_reason = NULL, bounce_retry_count = 0,
+                last_bounce_message_id = NULL,
+                autoreply_reason = NULL,
+                reply_kind = CASE WHEN reply_kind = 'auto' THEN NULL ELSE reply_kind END,
+                replied_at = CASE WHEN reply_kind = 'auto' THEN NULL ELSE replied_at END,
+                status = 'mantener', next_action = 'enviar', discard_reason = NULL,
+                send_counter_reset_at = :now, updated_at = :now
+            WHERE id = :id
+        """), {"new_email": new_email, "old_email": current.get("email"), "now": now, "id": contact_id})
+        session.execute(text("""
+            UPDATE email_jobs SET status = 'cancelled', error_message = 'Cambio a mail alternativo'
+            WHERE contact_id = :id AND status = 'pending'
+        """), {"id": contact_id})
+        _auto_create_email_job(session, contact_id, "enviar")
+        insert_history(
+            session,
+            event_type="contact.updated",
+            entity_type="contact",
+            entity_id=str(contact_id),
+            message=f"Ahora se usa el mail alternativo {new_email} (antes: {current.get('email')}). "
+                    "Vuelve a la cola desde cero.",
+        )
+        updated = session.execute(
+            text(f"SELECT {_CONTACT_COLS} FROM contacts WHERE id = :id"), {"id": contact_id}
+        ).fetchone()
+    return row_to_dict(updated)
 
 
 def mark_reply_seen(contact_id: int) -> dict:
@@ -1859,27 +2021,90 @@ def _auto_create_email_job(
     })
 
 
-def render_template(template: dict, contact: dict) -> dict:
+# Tratamientos que no son nombres: "Ing. Juan Pérez" → "Juan".
+_NAME_TITLES = frozenset({
+    "ing", "lic", "sr", "sra", "srta", "dr", "dra", "arq", "cr", "cdor", "cra", "tec", "prof",
+})
+# Palabras de saludo que, sin el nombre, dejan la línea vacía de sentido
+# ("Estimado/a ," → se borra la línea).
+_GREETING_WORDS = frozenset({
+    "estimado", "estimada", "estimado/a", "estimados", "estimadas", "hola",
+    "sr", "sra", "señor", "señora", "querido", "querida", "buenos", "buenas", "días", "dias", "tardes",
+})
+
+
+def first_name(full_name: str | None) -> str:
+    """Primer nombre para el saludo: "MARÍA FLORENCIA DURRUTY" → "María".
+
+    Devuelve "" si el nombre no sirve (vacío, armado desde un email, con números
+    o una sola letra) — así el saludo sale sin nombre en vez de "Buenos días, rrhh2,".
+    """
+    parts = [p.strip(",.;:()") for p in str(full_name or "").split()]
+    parts = [p for p in parts if p]
+    while len(parts) > 1 and parts[0].lower().rstrip(".") in _NAME_TITLES:
+        parts = parts[1:]
+    if not parts:
+        return ""
+    first = parts[0]
+    if "@" in first or "_" in first or any(ch.isdigit() for ch in first) or len(first) < 2:
+        return ""
+    if first.lower().rstrip(".") in _NAME_TITLES:
+        return ""
+    if first.isupper() or first.islower():
+        first = first[:1].upper() + first[1:].lower()
+    return first
+
+
+def greeting(first: str, when_art: datetime | None = None) -> str:
+    """"Buenos días, Juan," antes de las 13 h (ART), "Buenas tardes, Juan," después."""
+    hour = (when_art or now_art()).hour
+    base = "Buenos días" if hour < 13 else "Buenas tardes"
+    return f"{base}, {first}," if first else f"{base},"
+
+
+def render_template(template: dict, contact: dict, when_art: datetime | None = None) -> dict:
+    """Reemplaza las variables de la plantilla:
+
+    {saludo}               → "Buenos días, Juan," / "Buenos días," (sin nombre)
+    {nombre}               → primer nombre (o nada)
+    {empresa_o_su_empresa} → la empresa, o "su empresa" si no se conoce
+    {company}              → igual que la anterior (compatibilidad)
+    {name}                 → nombre completo; si falta, la línea que queda vacía se borra
+    """
     import re as _re
     name = (contact.get("name") or "").strip()
-    company = (contact.get("company") or "su empresa").strip()
+    first = first_name(name)
+    company = (contact.get("company") or "").strip() or "su empresa"
+    variables = {
+        "{saludo}": greeting(first, when_art),
+        "{nombre}": first,
+        "{empresa_o_su_empresa}": company,
+        "{company}": company,
+    }
+    subject = template.get("subject", "")
+    body = template.get("body", "")
+    for key, value in variables.items():
+        subject = subject.replace(key, value)
+        body = body.replace(key, value)
 
-    subject = template.get("subject", "").replace("{company}", company)
-    body = template.get("body", "").replace("{company}", company)
-
-    if name:
-        subject = subject.replace("{name}", name)
-        body = body.replace("{name}", name)
+    usable_name = name if first else ""
+    if usable_name:
+        subject = subject.replace("{name}", usable_name)
+        body = body.replace("{name}", usable_name)
     else:
         subject = subject.replace("{name}", "").strip(" ,")
-        # Si una línea queda solo con puntuación después de quitar {name}, eliminamos la línea
+        # Sin nombre: si la línea queda solo con puntuación o con palabras de
+        # saludo ("Estimado/a ,"), se elimina la línea entera.
         cleaned = []
         for line in body.split("\n"):
-            replaced = line.replace("{name}", "")
-            if replaced.strip().strip(",.;: ") == "" and "{name}" in line:
-                continue
-            cleaned.append(replaced)
-        body = _re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned))
+            if "{name}" in line:
+                rest = line.replace("{name}", "")
+                words = [w for w in _re.split(r"[\s,.;:!¡]+", rest.lower()) if w]
+                if all(w in _GREETING_WORDS for w in words):
+                    continue
+                line = _re.sub(r"\s+([,.;:])", r"\1", rest)
+            cleaned.append(line)
+        body = _re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned)).lstrip("\n")
 
     return {"subject": subject, "body": body}
 
@@ -2156,7 +2381,49 @@ def delete_schedule(schedule_id: int) -> dict:
 # Email jobs
 # ---------------------------------------------------------------------------
 
+def estimate_send_times(pending: list[dict], rules, sent_today: int,
+                        last_sent: datetime | None, now: datetime) -> dict[int, datetime]:
+    """Simula el envío automático para estimar cuándo sale cada job pendiente.
+
+    Mismo ritmo que process_pending_email_jobs: 1 mail cada interval_minutes,
+    solo en la ventana horaria y los días de envío, y como mucho daily_limit
+    por día. `pending` debe venir en el orden de la cola (scheduled_at, id).
+    Es una estimación: si un job se saltea por las reglas (p. ej. otro mail a
+    la misma empresa ese día), los siguientes salen antes.
+    """
+    out: dict[int, datetime] = {}
+    if last_sent is not None and last_sent.tzinfo is None:
+        last_sent = last_sent.replace(tzinfo=timezone.utc)
+    cursor = now if last_sent is None else max(now, last_sent + timedelta(minutes=rules.interval_minutes))
+    used_by_day: dict = {now.astimezone(ART_TZ).date(): sent_today}
+    interval = timedelta(minutes=rules.interval_minutes)
+
+    for job in pending:
+        sched = job.get("scheduled_at")
+        if isinstance(sched, str):
+            sched = parse_iso_datetime(sched)
+        if sched is not None:
+            if sched.tzinfo is None:
+                sched = sched.replace(tzinfo=timezone.utc)
+            cursor = max(cursor, sched)
+        for _ in range(400):  # tope de seguridad: nunca más de ~400 días adelante
+            cursor = _first_slot_at_or_after(cursor, rules)
+            day = cursor.astimezone(ART_TZ).date()
+            if used_by_day.get(day, 0) < rules.daily_limit:
+                break
+            next_day = cursor.astimezone(ART_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+            cursor = (next_day + timedelta(days=1)).astimezone(timezone.utc)
+        out[job["id"]] = cursor
+        used_by_day[day] = used_by_day.get(day, 0) + 1
+        cursor = cursor + interval
+    return out
+
+
 def get_email_jobs() -> list[dict]:
+    """Todos los jobs, con `estimated_at` (hora estimada real de envío) en los
+    pendientes. scheduled_at solo marca el orden y el "no antes de"."""
+    from modules import send_rules
+
     # template/cv NULL = automático por rubro: para el listado se muestra el
     # nombre efectivo resuelto vía sector_defaults del rubro del contacto.
     with get_session() as session:
@@ -2175,9 +2442,24 @@ def get_email_jobs() -> list[dict]:
             LEFT JOIN message_templates mt_sd ON ej.template_id IS NULL AND mt_sd.id = sd.template_id
             LEFT JOIN cv_files cv_sd ON ej.cv_file_id IS NULL AND cv_sd.id = sd.cv_file_id
             LEFT JOIN delivery_schedules ds ON ej.schedule_id = ds.id
-            ORDER BY ej.scheduled_at ASC
+            ORDER BY ej.scheduled_at ASC, ej.id ASC
         """)).fetchall()
-        return [row_to_dict(r) for r in rows]
+        jobs = [row_to_dict(r) for r in rows]
+        rules = send_rules.load_rules(session)
+        sent_today, last_sent = session.execute(text(
+            "SELECT COUNT(*), MAX(sent_at) FROM email_jobs WHERE sent_at >= :t0"
+        ), {"t0": _today_start_utc()}).fetchone()
+
+    pending = [j for j in jobs if j.get("status") in ("pending", "processing")]
+    try:
+        estimates = estimate_send_times(pending, rules, int(sent_today or 0), last_sent, now_utc())
+    except Exception as exc:  # una estimación nunca debe romper el listado
+        print(f"[email_jobs] No se pudo estimar horarios: {exc}")
+        estimates = {}
+    for j in jobs:
+        est = estimates.get(j["id"])
+        j["estimated_at"] = est.isoformat() if est else None
+    return jobs
 
 
 def create_email_job(payload: dict) -> dict:

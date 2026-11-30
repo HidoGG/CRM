@@ -87,6 +87,24 @@ export function useSchedules() {
     staleTime: 10 * 60_000,
   });
 }
+const EMPTY_METRICS = {
+  enviados: 0, entregados: 0, rebotados: 0, fallidos: 0, en_cola: 0, contactados: 0,
+  respuestas: 0, autorespuestas: 0, contactos_rebotados: 0, sin_ver: 0,
+  tasa_entrega: null, tasa_rebote: null, tasa_respuesta: null,
+};
+
+// Métricas únicas (backend: calcular_metricas). Las usan Hoy y Estadísticas,
+// así los números coinciden en todas las pantallas.
+export function useMetrics() {
+  return useQuery({
+    queryKey: ['metrics'],
+    queryFn: fetchers.metrics,
+    placeholderData: { total: EMPTY_METRICS, hoy: EMPTY_METRICS },
+    staleTime: 60_000,
+    refetchOnWindowFocus: true,
+  });
+}
+
 export function useEmailJobs() {
   return useQuery({ queryKey: ['emailJobs'], queryFn: fetchers.emailJobs, placeholderData: [] });
 }
@@ -129,12 +147,12 @@ export function useCareerSessions() {
 
 // Mapa scope → query keys (compatible con el viejo refreshData(scope))
 const SCOPE_KEYS = {
-  jobs: [['emailJobs'], ['gmailStatus']],
+  jobs: [['emailJobs'], ['gmailStatus'], ['metrics']],
   cvs: [['cvFiles']],
   templates: [['templates']],
   schedules: [['schedules']],
   // Tras una acción sobre contactos también cambian la cola y el ciclo
-  contacts: [['contacts'], ['summary'], ['reporting'], ['templateStats'], ['emailJobs'], ['cycle']],
+  contacts: [['contacts'], ['summary'], ['reporting'], ['templateStats'], ['emailJobs'], ['cycle'], ['metrics']],
   sectorDefaults: [['sectorDefaults']],
 };
 

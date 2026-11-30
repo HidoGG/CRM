@@ -683,7 +683,7 @@ function AuthenticatedApp({ theme, toggleTheme }) {
         statusMessage={statusMessage}
         overdueCount={reporting.queue.overdue}
         followUpDueCount={followUpDueCount}
-        unseenRepliesCount={contacts.filter((c) => c.replied_at && !c.reply_seen_at).length}
+        unseenRepliesCount={contacts.filter((c) => c.replied_at && !c.reply_seen_at && c.reply_kind !== 'auto').length}
         theme={theme}
         toggleTheme={toggleTheme}
         isOpen={sidebarOpen}
