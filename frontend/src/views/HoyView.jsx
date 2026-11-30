@@ -42,14 +42,18 @@ function fmtDateTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
   return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' }) + ' ' +
-    d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }) + ' a. m.';
+    d.toLocaleTimeString('es-AR', {
+      hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'America/Argentina/Buenos_Aires',
+    }) + ' hs';
 }
 
 function buildStats(contacts, emailJobs) {
-  const sent    = emailJobs.filter(j => j.status === 'sent' || j.status === 'completed').length;
+  // Enviados = mails que salieron de verdad (incluye los que después rebotaron).
+  // Los fallidos nunca salieron: no se suman a "Enviados".
+  const sent    = emailJobs.filter(j => ['sent', 'completed', 'bounced'].includes(j.status)).length;
   const failed  = emailJobs.filter(j => j.status === 'failed' || j.status === 'error').length;
   const pending = emailJobs.filter(j => j.status === 'pending').length;
-  const total   = sent + failed;
+  const total   = sent;
 
   const bounced   = contacts.filter(c => c.bounced_at).length;
   const replied   = contacts.filter(c => c.replied_at).length;

@@ -4,6 +4,19 @@ import { TemplatesView } from './TemplatesView';
 import { SchedulesView } from './SchedulesView';
 import { useCvFiles, useGmailStatus, useSchedules, useTemplateStats, useTemplates } from '../lib/queries';
 import { API_BASE, apiFetch } from '../lib/api';
+import { describeWeekdays } from '../lib/weekdays';
+
+// "1 mail cada 20 min · 8–17 h · Lun–Sáb · hasta 27/día", leído del cronograma
+// por defecto (antes era un texto fijo que no coincidía con la realidad).
+function describeDefaultSchedule(schedules) {
+  const s = schedules.find((x) => Number(x.is_default) === 1);
+  if (!s) return 'Sin cronograma por defecto';
+  const interval = Number(s.interval_minutes) || 0;
+  const auto = interval > 0 ? Math.floor(Math.max(0, (s.end_hour_art - s.start_hour_art) * 60) / interval) : 0;
+  const limit = s.daily_limit ? Number(s.daily_limit) : auto;
+  return `Automático · 1 mail cada ${interval} min · ${s.start_hour_art}–${s.end_hour_art} h · `
+    + `${describeWeekdays(s.send_weekdays)} · hasta ${limit}/día`;
+}
 
 const TABS = [
   { id: 'cola',         label: 'Conexión y CVs'   },
@@ -54,7 +67,7 @@ export function EnviosView({ onRefresh }) {
         </div>
         {gmailStatus.authorized && (
           <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-            Automático cada 10 min · Lun–Sáb
+            {describeDefaultSchedule(schedules)}
           </span>
         )}
       </div>

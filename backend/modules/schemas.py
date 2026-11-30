@@ -169,6 +169,10 @@ class ScheduleCreate(BaseModel):
     interval_minutes: int = Field(default=30, ge=1)
     start_hour_art: int = Field(default=8, ge=0, le=23)
     end_hour_art: int = Field(default=18, ge=0, le=23)
+    max_sends_per_contact: int | None = Field(default=None, ge=1, le=10)
+    min_days_between_sends: int | None = Field(default=None, ge=1, le=365)
+    daily_limit: int | None = Field(default=None, ge=1, le=200)
+    send_weekdays: str | None = Field(default=None, pattern=r"^[0-6](,[0-6])*$")
 
 
 class ScheduleUpdate(BaseModel):
@@ -176,6 +180,16 @@ class ScheduleUpdate(BaseModel):
     interval_minutes: int | None = Field(default=None, ge=1)
     start_hour_art: int | None = Field(default=None, ge=0, le=23)
     end_hour_art: int | None = Field(default=None, ge=0, le=23)
+    # Reglas de envío (Etapa 1). daily_limit None = automático.
+    max_sends_per_contact: int | None = Field(default=None, ge=1, le=10)
+    min_days_between_sends: int | None = Field(default=None, ge=1, le=365)
+    daily_limit: int | None = Field(default=None, ge=1, le=200)
+    # Convención Python: 0 = lunes … 6 = domingo (el frontend NO usa getDay()).
+    send_weekdays: str | None = Field(default=None, pattern=r"^[0-6](,[0-6])*$")
+
+
+class ReminderTemplateUpdate(BaseModel):
+    template_id: int | None = None
 
 
 # ---------------------------------------------------------------------------

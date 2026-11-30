@@ -221,9 +221,55 @@ def _delete_verifier() -> None:
             pass
 
 
+class GmailAuthError(RuntimeError):
+    """Permiso de Gmail ausente, vencido o revocado: hay que reconectar."""
+
+
+class GmailTemporaryError(RuntimeError):
+    """Falla pasajera (red, error 5xx o cuota de Google). Se reintenta más
+    tarde y el permiso guardado NO se borra."""
+
+
+def set_auth_state(ok: bool, error: str | None = None) -> None:
+    """Guarda si Gmail está utilizable, para mostrarlo en la app."""
+    try:
+        from modules.database import get_session
+        from sqlalchemy import text
+        with get_session() as session:
+            for key, value in (("gmail_auth_ok", "1" if ok else "0"),
+                               ("gmail_auth_error", (error or "")[:300])):
+                session.execute(text("""
+                    INSERT INTO system_settings (key, value) VALUES (:k, :v)
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                """), {"k": key, "v": value})
+    except Exception as exc:
+        print(f"[gmail_service] No se pudo guardar el estado de Gmail: {exc}")
+
+
+def _get_auth_error() -> str:
+    try:
+        from modules.database import get_session
+        from sqlalchemy import text
+        with get_session() as session:
+            row = session.execute(
+                text("SELECT value FROM system_settings WHERE key = 'gmail_auth_error'")
+            ).fetchone()
+            return row[0] if row and row[0] else ""
+    except Exception:
+        return ""
+
+
 def _get_credentials():
-    """Carga y refresca credenciales. Si el refresh falla, limpia el token."""
+    """Carga y refresca credenciales.
+
+    - Permiso revocado o vencido (invalid_grant): se borra el token y se marca
+      Gmail como desconectado → la cola se pausa y la app muestra el aviso.
+    - Falla pasajera (sin internet, Google caído): se CONSERVA el token y se
+      lanza GmailTemporaryError. Antes se borraba el token en este caso, y una
+      sola falla de red dejaba a Gmail desconectado hasta reautorizar a mano.
+    """
     from google.oauth2.credentials import Credentials
+    from google.auth.exceptions import RefreshError, TransportError
     from google.auth.transport.requests import Request
 
     token_str = _load_token_str()
@@ -246,13 +292,18 @@ def _get_credentials():
     if creds and creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
-            _save_token_str(creds.to_json())
-            return creds
-        except Exception as exc:
-            # Token revocado o vencido sin posibilidad de refresh
-            print(f"[gmail_service] Token refresh fallido, limpiando: {exc}")
+        except RefreshError as exc:
+            if getattr(exc, "retryable", False):
+                raise GmailTemporaryError(str(exc)) from exc
+            print(f"[gmail_service] Permiso de Gmail vencido o revocado: {exc}")
+            set_auth_state(False, "Google rechazó el permiso guardado. Hay que reconectar Gmail.")
             _clear_token()
             return None
+        except (TransportError, OSError) as exc:
+            print(f"[gmail_service] Falla temporal al renovar el permiso (se conserva): {exc}")
+            raise GmailTemporaryError(str(exc)) from exc
+        _save_token_str(creds.to_json())
+        return creds
 
     return None
 
@@ -293,20 +344,31 @@ def exchange_code(code: str) -> None:
     flow.fetch_token(**kwargs)
     _save_token_str(flow.credentials.to_json())
     _delete_verifier()
+    set_auth_state(True)
+    _live_check_cache["ok"] = None  # olvidar un "rechazado" anterior
+
+
+def auth_check() -> str:
+    """'ok' | 'temporal' | 'desconectado'. El envío lo consulta antes de tomar jobs."""
+    try:
+        return "ok" if _get_credentials() else "desconectado"
+    except GmailTemporaryError:
+        return "temporal"
 
 
 def is_authorized() -> bool:
-    return _get_credentials() is not None
+    return auth_check() == "ok"
 
 
 def _build_service():
-    """Construye el cliente de la Gmail API o lanza RuntimeError si no hay token."""
+    """Construye el cliente de la Gmail API. Lanza GmailAuthError si no hay
+    permiso (subclase de RuntimeError: los llamadores viejos siguen andando)."""
     from googleapiclient.discovery import build
 
     creds = _get_credentials()
     if not creds:
-        raise RuntimeError(
-            "Gmail no está autorizado. Completá el flujo OAuth desde la sección Envíos."
+        raise GmailAuthError(
+            "Gmail no está autorizado. Reconectalo desde Configuración."
         )
     return build("gmail", "v1", credentials=creds)
 
@@ -377,9 +439,23 @@ def send_email(
     msg["Subject"] = subject
 
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-    result = service.users().messages().send(
-        userId="me", body={"raw": raw}
-    ).execute()
+    from googleapiclient.errors import HttpError
+    try:
+        result = service.users().messages().send(
+            userId="me", body={"raw": raw}
+        ).execute()
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", 0)
+        detail = str(exc).lower()
+        if status == 429 or "ratelimitexceeded" in detail or "dailylimitexceeded" in detail:
+            raise GmailTemporaryError(f"Límite de envíos de Gmail alcanzado: {exc}") from exc
+        if status in (401, 403):
+            raise GmailAuthError(f"Gmail rechazó el permiso: {exc}") from exc
+        if status >= 500:
+            raise GmailTemporaryError(f"Gmail no respondió bien ({status}): {exc}") from exc
+        raise
+    except (OSError, TimeoutError) as exc:
+        raise GmailTemporaryError(f"Sin conexión con Gmail: {exc}") from exc
     return {"id": result.get("id", ""), "thread_id": result.get("threadId", "")}
 
 
@@ -422,11 +498,52 @@ def create_draft(
     }
 
 
+_live_check_cache: dict = {"ok": None, "ts": 0.0}
+_LIVE_CHECK_TTL = 300  # 5 minutos
+
+
+def _live_check(creds) -> bool | None:
+    """Prueba el permiso de verdad (users.getProfile), con caché de 5 min.
+    True = funciona; False = Google lo rechazó; None = no se pudo comprobar."""
+    import time
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+    if _live_check_cache["ok"] is not None and time.monotonic() - _live_check_cache["ts"] < _LIVE_CHECK_TTL:
+        return _live_check_cache["ok"]
+    try:
+        build("gmail", "v1", credentials=creds).users().getProfile(userId="me").execute()
+        ok = True
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", 0)
+        if status in (401, 403):
+            ok = False
+        else:
+            return None
+    except Exception:
+        return None
+    _live_check_cache["ok"], _live_check_cache["ts"] = ok, time.monotonic()
+    return ok
+
+
+def _paused_jobs_count() -> int:
+    try:
+        from modules.database import get_session
+        from sqlalchemy import text
+        with get_session() as session:
+            return int(session.execute(text(
+                "SELECT COUNT(*) FROM email_jobs WHERE status = 'pending' AND scheduled_at <= now()"
+            )).scalar() or 0)
+    except Exception:
+        return 0
+
+
 def get_status() -> dict:
+    """Estado REAL de Gmail para la app (banner rojo y pantalla de Configuración)."""
     try:
         _get_client_config()
     except RuntimeError as e:
-        return {"authorized": False, "has_readonly": False, "reason": str(e), "needs_reauth": False}
+        return {"authorized": False, "has_readonly": False, "reason": str(e),
+                "needs_reauth": False, "paused_jobs": 0, "last_error": ""}
 
     # Detectar token ilegible ANTES de que _get_credentials() lo borre.
     # Ocurre cuando CRM_API_KEY rotó y el token Fernet ya no se puede descifrar.
@@ -435,22 +552,39 @@ def get_status() -> dict:
     if raw and not _load_token(raw):
         needs_reauth = True
 
-    creds = _get_credentials()
+    try:
+        creds = _get_credentials()
+    except GmailTemporaryError as exc:
+        # Falla pasajera: el permiso sigue guardado, no mostrar "desconectado".
+        return {"authorized": True, "has_readonly": has_readonly_scope(),
+                "reason": "Gmail no responde en este momento; se reintenta solo.",
+                "needs_reauth": False, "temporary_error": str(exc)[:200],
+                "paused_jobs": 0, "last_error": ""}
+
+    if creds and _live_check(creds) is False:
+        set_auth_state(False, "Google rechazó el permiso guardado. Hay que reconectar Gmail.")
+        creds = None
+
     if not creds:
-        reason = (
-            "Tu sesión de Gmail venció por un cambio de configuración. Re-autorizá desde Envíos."
-            if needs_reauth
-            else "Token no generado. Completá la autorización."
-        )
+        last_error = _get_auth_error()
+        if needs_reauth:
+            reason = "Tu sesión de Gmail venció por un cambio de configuración. Reconectá Gmail."
+        elif last_error:
+            reason = last_error
+        else:
+            reason = "Gmail no está conectado. Conectalo para que salgan los mails."
         return {
             "authorized": False,
             "has_readonly": False,
             "reason": reason,
             "needs_reauth": needs_reauth,
+            "paused_jobs": _paused_jobs_count(),
+            "last_error": last_error,
         }
     readonly = has_readonly_scope()
     reason = "Listo para enviar" if readonly else (
         "Listo para enviar. Para detectar respuestas y rebotes, "
         "volvé a autorizar Gmail (falta el permiso de lectura)."
     )
-    return {"authorized": True, "has_readonly": readonly, "reason": reason, "needs_reauth": False}
+    return {"authorized": True, "has_readonly": readonly, "reason": reason,
+            "needs_reauth": False, "paused_jobs": 0, "last_error": ""}

@@ -96,6 +96,9 @@ export function useGmailStatus() {
     queryFn: fetchers.gmailStatus,
     placeholderData: { authorized: false, has_readonly: false },
     staleTime: 2 * 60_000,
+    // Se vuelve a consultar cada 5 min: si Gmail se desconecta, la franja
+    // roja aparece sola sin recargar la página.
+    refetchInterval: 5 * 60_000,
   });
 }
 export function useTemplateStats() {

@@ -269,40 +269,33 @@ def _extract_alternative_email(body_text: str, original_email: str) -> str | Non
 
 
 def _store_autoreply_detection(job: dict, reason: str, alt_email: str | None, reply_thread_id: str | None = None) -> None:
-    """Persiste la detección de auto-respuesta: actualiza contacto e inserta historial."""
-    now = now_utc()
-    set_parts = [
-        "autoreply_reason = :reason",
-        "next_action = 'revisar'",
-        "status = 'revisar'",
-        "updated_at = :now",
-    ]
-    params: dict = {"reason": reason, "now": now, "id": job["contact_id"]}
-    if alt_email:
-        set_parts.append("alternative_email = :alt_email")
-        params["alt_email"] = alt_email
+    """Persiste una auto-respuesta (vacaciones, licencia, ya no trabaja ahí…).
 
+    - Sin otro mail de contacto: el contacto SIGUE en la cola; las reglas de
+      envío (send_rules) postergan su próximo mail 14 días desde la
+      auto-respuesta. Antes se lo sacaba de la cola para siempre.
+    - Con otro mail de contacto ("escribir a …"): pasa a Revisar para que
+      Gabriel decida si cambia la dirección.
+    - Una auto-respuesta nunca tapa una respuesta real (reply_kind queda 'real').
+    """
+    now = now_utc()
     msg = f"Auto-respuesta de {job['email']} — motivo: {reason}"
     if alt_email:
         msg += f" — email alternativo: {alt_email}"
 
     with get_session() as session:
-        session.execute(
-            text(f"UPDATE contacts SET {', '.join(set_parts)} WHERE id = :id"),
-            params,
-        )
-        # Una auto-respuesta también es una respuesta: sin esto, contact.replied_at
-        # nunca se toca y el contacto no aparece en "Respuestas recibidas" (que
-        # filtra por replied_at) aunque el usuario haya recibido un mensaje real
-        # a su casilla. Mismo criterio que la respuesta real: limpiar
-        # reply_seen_at para que reaparezca como no revisada aunque ya se
-        # hubiera visto una respuesta anterior de este contacto.
+        # replied_at se actualiza igual (aparece en "Respuestas recibidas") y se
+        # limpia reply_seen_at para que reaparezca como no revisada.
         session.execute(
             text("""
-                UPDATE contacts SET replied_at = :now, reply_seen_at = NULL, updated_at = :now
+                UPDATE contacts
+                SET autoreply_reason = :reason,
+                    alternative_email = COALESCE(:alt_email, alternative_email),
+                    reply_kind = CASE WHEN reply_kind = 'real' THEN 'real' ELSE 'auto' END,
+                    replied_at = :now, reply_seen_at = NULL, updated_at = :now
                 WHERE id = :id
             """),
-            {"now": now, "id": job["contact_id"]},
+            {"reason": reason, "alt_email": alt_email, "now": now, "id": job["contact_id"]},
         )
         # Si la auto-respuesta cayó en un thread nuevo (threading roto por el
         # auto-responder), guardamos ESE thread_id para que los links a Gmail
@@ -317,15 +310,21 @@ def _store_autoreply_detection(job: dict, reason: str, alt_email: str | None, re
                 text("UPDATE email_jobs SET replied_at = :now WHERE id = :job_id AND replied_at IS NULL"),
                 {"now": now, "job_id": job["id"]},
             )
-        # El contacto pasa a 'revisar': cancelar su job pendiente para que no
-        # se le siga enviando. "Volver a cola" lo re-crea si corresponde.
-        session.execute(
-            text("""
-                UPDATE email_jobs SET status = 'cancelled', error_message = :err
-                WHERE contact_id = :id AND status = 'pending'
-            """),
-            {"err": f"Auto-respuesta: {reason}", "id": job["contact_id"]},
-        )
+        if alt_email:
+            session.execute(
+                text("""
+                    UPDATE contacts SET status = 'revisar', next_action = 'revisar', updated_at = :now
+                    WHERE id = :id AND COALESCE(reply_kind, '') <> 'real'
+                """),
+                {"now": now, "id": job["contact_id"]},
+            )
+            session.execute(
+                text("""
+                    UPDATE email_jobs SET status = 'cancelled', error_message = :err
+                    WHERE contact_id = :id AND status = 'pending'
+                """),
+                {"err": f"Auto-respuesta con otro mail: {alt_email}"[:500], "id": job["contact_id"]},
+            )
         insert_history(
             session,
             event_type="email.autoreply",
@@ -338,6 +337,117 @@ def _store_autoreply_detection(job: dict, reason: str, alt_email: str | None, re
             ),
         )
     print(f"[engagement] Auto-respuesta: {job['email']} — {reason}" + (f" → {alt_email}" if alt_email else ""))
+
+
+# ── Qué hacer con cada tipo de rebote ──────────────────────────────────────────
+# Permanente: la dirección no existe o rechaza el correo → Sacar automático.
+# Temporal (casilla llena, servidor caído): un solo reintento a los 7 días.
+# tamano_excedido: el CV pesa demasiado para ese servidor; reintentar no sirve.
+PERMANENT_BOUNCES = frozenset({
+    "usuario_inexistente", "dominio_invalido", "direccion_invalida",
+    "rechazado_politica", "casilla_desactivada", "rebote_email",
+})
+TEMPORARY_BOUNCES = frozenset({"casilla_llena", "rebote_temporario"})
+REVIEW_BOUNCES = frozenset({"tamano_excedido"})
+BOUNCE_RETRY_DAYS = 7
+
+
+def _mark_last_sent_job_bounced(session, contact_id: int, reason: str) -> None:
+    """Solo el ÚLTIMO envío rebotó; los anteriores (si hubo) sí llegaron.
+    'bounced' = salió y rebotó (no cuenta como fallido ni para el límite)."""
+    session.execute(text("""
+        UPDATE email_jobs SET status = 'bounced', error_message = :e
+        WHERE id = (
+            SELECT id FROM email_jobs WHERE contact_id = :id AND status = 'sent'
+            ORDER BY sent_at DESC NULLS LAST LIMIT 1
+        )
+    """), {"e": f"Rebote: {reason}", "id": contact_id})
+
+
+def _register_bounce(session, contact: dict, reason: str, msg_id: str | None,
+                     now: datetime, final_status: str) -> None:
+    """Rebote definitivo: 'sacar' (permanente) o 'revisar' (p. ej. CV muy pesado)."""
+    next_action = "descartar" if final_status == "sacar" else "revisar"
+    discard = "rebote_email"
+    session.execute(text("""
+        UPDATE contacts
+        SET bounced_at = :now, bounce_reason = :reason, last_bounce_message_id = :mid,
+            status = :st, next_action = :na,
+            discard_reason = COALESCE(:discard, discard_reason),
+            updated_at = :now
+        WHERE id = :id
+    """), {"now": now, "reason": reason, "mid": msg_id, "st": final_status,
+           "na": next_action, "discard": discard, "id": contact["id"]})
+    _mark_last_sent_job_bounced(session, contact["id"], reason)
+    session.execute(text("""
+        UPDATE email_jobs SET status = 'cancelled', error_message = :err
+        WHERE contact_id = :id AND status = 'pending'
+    """), {"err": f"Rebote: {reason}", "id": contact["id"]})
+    destino = "pasa a Sacar" if final_status == "sacar" else "pasa a Revisar"
+    insert_history(
+        session,
+        event_type="email.bounced",
+        entity_type="contact",
+        entity_id=str(contact["id"]),
+        message=f"Rebote detectado para {contact['email']} — motivo: {reason} — {destino}",
+        metadata_json=json.dumps(
+            {"email": contact["email"], "bounce_reason": reason, "final_status": final_status},
+            ensure_ascii=True,
+        ),
+    )
+    print(f"[engagement] Rebote: {contact['email']} — {reason} → {final_status}")
+
+
+def _register_temporary_bounce(session, contact: dict, reason: str, msg_id: str | None,
+                               now: datetime) -> None:
+    """Primer rebote temporal: no se marca como rebotado; se reintenta UNA vez
+    a los 7 días. Si vuelve a rebotar, el segundo aviso lo manda a Sacar."""
+    from modules import send_rules
+    from modules.crm_service import _first_slot_at_or_after
+
+    session.execute(text("""
+        UPDATE contacts SET bounce_reason = :reason, bounce_retry_count = 1,
+               last_bounce_message_id = :mid, updated_at = :now
+        WHERE id = :id
+    """), {"reason": reason, "mid": msg_id, "now": now, "id": contact["id"]})
+    _mark_last_sent_job_bounced(session, contact["id"], reason)
+
+    rules = send_rules.load_rules(session)
+    retry_at = _first_slot_at_or_after(now + timedelta(days=BOUNCE_RETRY_DAYS), rules)
+    pending = session.execute(text("""
+        SELECT id FROM email_jobs WHERE contact_id = :id AND status = 'pending'
+        ORDER BY scheduled_at ASC LIMIT 1
+    """), {"id": contact["id"]}).fetchone()
+    if pending:
+        session.execute(text("""
+            UPDATE email_jobs SET scheduled_at = GREATEST(scheduled_at, :t) WHERE id = :jid
+        """), {"t": retry_at, "jid": pending[0]})
+    else:
+        # El envío que rebotó no cuenta para el límite: el reintento repite ese
+        # mismo mail (1.º o recordatorio, según lo que haya llegado antes).
+        sends = session.execute(text("""
+            SELECT COUNT(*) FROM email_jobs ej JOIN contacts c ON c.id = ej.contact_id
+            WHERE ej.contact_id = :id AND ej.status = 'sent'
+              AND (c.send_counter_reset_at IS NULL OR ej.sent_at > c.send_counter_reset_at)
+        """), {"id": contact["id"]}).scalar() or 0
+        session.execute(text("""
+            INSERT INTO email_jobs (contact_id, template_id, cv_file_id, frequency_days,
+                schedule_id, scheduled_at, status, created_at, is_reminder)
+            VALUES (:cid, NULL, NULL, 0,
+                (SELECT id FROM delivery_schedules WHERE is_default = 1 LIMIT 1),
+                :t, 'pending', :now, :rem)
+        """), {"cid": contact["id"], "t": retry_at, "now": now, "rem": int(sends) >= 1})
+    insert_history(
+        session,
+        event_type="email.bounce_retry",
+        entity_type="contact",
+        entity_id=str(contact["id"]),
+        message=(f"Rebote temporal para {contact['email']} — motivo: {reason} — "
+                 f"se reintenta una vez el {retry_at.astimezone(_ART_TZ).strftime('%d/%m')}"),
+        metadata_json=json.dumps({"email": contact["email"], "bounce_reason": reason},
+                                 ensure_ascii=True),
+    )
+    print(f"[engagement] Rebote temporal: {contact['email']} — {reason} — reintento en 7 días")
 
 
 # Ventanas y límites conservadores de cuota:
@@ -788,10 +898,27 @@ def _check_replies(service, my_email: str) -> tuple[int, int]:
             # reply_seen_at para que reaparezca como no revisada.
             session.execute(
                 text("""
-                    UPDATE contacts SET replied_at = :now, reply_seen_at = NULL, updated_at = :now
+                    UPDATE contacts SET replied_at = :now, reply_seen_at = NULL,
+                        reply_kind = 'real', updated_at = :now
                     WHERE id = :id
                 """),
                 {"now": now, "id": job["contact_id"]},
+            )
+            # Contestó de verdad: no se le escribe más. Sale de la cola y queda
+            # en Seguimiento para que Gabriel le responda a mano.
+            session.execute(
+                text("""
+                    UPDATE contacts SET status = 'seguimiento', next_action = 'revisar'
+                    WHERE id = :id AND next_action IN ('enviar', 'seguir')
+                """),
+                {"id": job["contact_id"]},
+            )
+            session.execute(
+                text("""
+                    UPDATE email_jobs SET status = 'cancelled', error_message = 'Respondió'
+                    WHERE contact_id = :id AND status = 'pending'
+                """),
+                {"id": job["contact_id"]},
             )
             insert_history(
                 session,
@@ -835,8 +962,10 @@ def _check_bounces(service) -> int:
         print(f"[engagement] No se pudieron listar rebotes: {exc}")
         return 0
 
-    # Dict email_lower → reason (si hay dos mensajes para el mismo email, gana el último)
-    candidates: dict[str, str] = {}
+    # Dict email_lower → (reason, id del aviso). Si hay dos avisos para el mismo
+    # email, gana el último. El id evita procesar dos veces el mismo aviso
+    # (los avisos viejos siguen apareciendo en cada sincronización).
+    candidates: dict[str, tuple[str, str | None]] = {}
 
     for item in listing.get("messages", []):
         try:
@@ -868,7 +997,7 @@ def _check_bounces(service) -> int:
         reason = _parse_bounce_reason(payload)
 
         for email in emails_in_msg:
-            candidates[email] = reason
+            candidates[email] = (reason, msg.get("id") or item.get("id"))
 
     if not candidates:
         return 0
@@ -878,10 +1007,11 @@ def _check_bounces(service) -> int:
     emails_sorted = sorted(candidates.keys())
 
     with get_session() as session:
-        # ── Caso 1: nuevos rebotes (bounced_at IS NULL) — registro completo ──
+        # ── Caso 1: nuevos rebotes (bounced_at IS NULL) ──
         new_rows = session.execute(
             text("""
-                SELECT id, email FROM contacts
+                SELECT id, email, bounce_retry_count, last_bounce_message_id
+                FROM contacts
                 WHERE lower(email) IN :emails AND bounced_at IS NULL
             """).bindparams(bindparam("emails", expanding=True)),
             {"emails": emails_sorted},
@@ -889,46 +1019,17 @@ def _check_bounces(service) -> int:
 
         for row in new_rows:
             contact = row_to_dict(row)
-            reason = candidates.get(contact["email"].lower(), "rebote_email")
-            session.execute(
-                text("""
-                    UPDATE contacts
-                    SET bounced_at = :now, status = 'revisar', next_action = 'revisar',
-                        discard_reason = COALESCE(discard_reason, 'rebote_email'),
-                        bounce_reason = :reason, updated_at = :now
-                    WHERE id = :id
-                """),
-                {"now": now, "reason": reason, "id": contact["id"]},
-            )
-            session.execute(
-                text("""
-                    UPDATE email_jobs SET status = 'failed', error_message = :err
-                    WHERE contact_id = :id AND status = 'sent'
-                """),
-                {"err": f"Rebote: {reason}", "id": contact["id"]},
-            )
-            # Cancelar el job pendiente de la cola circular: a una dirección
-            # que rebotó no se le vuelve a enviar (protege la reputación).
-            session.execute(
-                text("""
-                    UPDATE email_jobs SET status = 'cancelled', error_message = :err
-                    WHERE contact_id = :id AND status = 'pending'
-                """),
-                {"err": f"Rebote: {reason}", "id": contact["id"]},
-            )
-            insert_history(
-                session,
-                event_type="email.bounced",
-                entity_type="contact",
-                entity_id=str(contact["id"]),
-                message=f"Rebote detectado para {contact['email']} — motivo: {reason}",
-                metadata_json=json.dumps(
-                    {"email": contact["email"], "bounce_reason": reason},
-                    ensure_ascii=True,
-                ),
-            )
+            reason, msg_id = candidates.get(contact["email"].lower(), ("rebote_email", None))
+            if msg_id and msg_id == contact.get("last_bounce_message_id"):
+                continue  # este aviso ya se procesó en una sincronización anterior
+            retries = int(contact.get("bounce_retry_count") or 0)
+            if reason in TEMPORARY_BOUNCES and retries == 0:
+                _register_temporary_bounce(session, contact, reason, msg_id, now)
+            elif reason in REVIEW_BOUNCES:
+                _register_bounce(session, contact, reason, msg_id, now, final_status="revisar")
+            else:
+                _register_bounce(session, contact, reason, msg_id, now, final_status="sacar")
             bounced += 1
-            print(f"[engagement] Rebote nuevo: {contact['email']} — {reason}")
 
         # ── Caso 2: rebotes ya registrados sin razón específica ──
         # Cubre: bounce_reason IS NULL (anteriores a la feature) y
@@ -946,7 +1047,7 @@ def _check_bounces(service) -> int:
 
         for row in stale_rows:
             contact = row_to_dict(row)
-            reason = candidates.get(contact["email"].lower(), "rebote_email")
+            reason = candidates.get(contact["email"].lower(), ("rebote_email", None))[0]
             session.execute(
                 text("UPDATE contacts SET bounce_reason = :reason WHERE id = :id"),
                 {"reason": reason, "id": contact["id"]},

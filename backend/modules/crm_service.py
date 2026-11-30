@@ -4,13 +4,12 @@ import csv
 import io
 import json
 import re
-import time
 from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
 
 from modules.database import get_session, insert_history, now_utc, row_to_dict
 from modules import industry_service
@@ -66,8 +65,10 @@ def _get_holidays(year: int) -> set[str]:
 
 
 def _is_sending_day(dt: datetime) -> bool:
-    """Lunes (0) a Sábado (5), sin feriados argentinos."""
-    if dt.weekday() == 6:  # Domingo
+    """Día habilitado en el cronograma por defecto (por defecto lunes a sábado)
+    y que no sea feriado argentino. Convención Python: 0 = lunes … 6 = domingo."""
+    from modules import send_rules
+    if dt.weekday() not in send_rules.cached_rules().weekdays:
         return False
     date_str = dt.date().isoformat() if isinstance(dt, datetime) else dt.isoformat()
     return date_str not in _get_holidays(dt.year)
@@ -702,7 +703,8 @@ _CONTACT_COLS = (
     "id, email, name, company, title, status, next_action, suggested_message, "
     "follow_up_date, portal_url, portal_status, discard_reason, source, notes, "
     "bounced_at, bounce_reason, industry, alternative_email, autoreply_reason, "
-    "replied_at, reply_seen_at, last_sent_at, created_at, updated_at"
+    "replied_at, reply_seen_at, reply_kind, last_sent_at, send_counter_reset_at, "
+    "created_at, updated_at"
 )
 
 
@@ -998,6 +1000,11 @@ def update_contact(contact_id: int, payload: dict) -> dict:
         # ('processing' cuenta como vivo — la cola circular crea el siguiente)
         new_action = normalize_next_action(updates.get("next_action", ""))
         prev_action = normalize_next_action(previous.get("next_action", ""))
+        # Volver a la cola a mano (botón Reanudar o edición) = empezar de cero:
+        # se reinicia el contador, así recibe un mail y, si no responde, un
+        # recordatorio — aunque antes hubiera recibido 10.
+        if new_action in {"enviar", "seguir"} and prev_action not in {"enviar", "seguir"}:
+            _reset_send_counter(session, contact_id)
         if new_action in {"enviar", "seguir"} and new_action != prev_action:
             existing_job = session.execute(
                 text("SELECT id FROM email_jobs WHERE contact_id = :id AND status IN ('pending', 'processing') LIMIT 1"),
@@ -1099,6 +1106,7 @@ def execute_contact_action(contact_id: int, payload: dict) -> dict:
                 UPDATE email_jobs SET status = 'cancelled'
                 WHERE contact_id = :id AND status = 'pending'
             """), {"id": contact_id})
+            _reset_send_counter(session, contact_id)
             _auto_create_email_job(session, contact_id, "enviar", schedule_id=sched_id)
             insert_history(session, event_type="contact.action_executed",
                            entity_type="contact", entity_id=str(contact_id),
@@ -1705,23 +1713,67 @@ def set_default_template(template_id: int) -> dict:
         return [row_to_dict(r) for r in rows]
 
 
+def get_reminder_template_id(session) -> int | None:
+    """Plantilla elegida para el recordatorio (2.º mail). None = la misma del rubro."""
+    row = session.execute(
+        text("SELECT value FROM app_settings WHERE key = 'reminder_template_id'")
+    ).fetchone()
+    try:
+        return int(row[0]) if row and row[0] else None
+    except (TypeError, ValueError):
+        return None
+
+
+def get_reminder_template_setting() -> dict:
+    with get_session() as session:
+        return {"template_id": get_reminder_template_id(session)}
+
+
+def set_reminder_template(template_id: int | None) -> dict:
+    """Elige (o quita, con None) la plantilla de recordatorio."""
+    with get_session() as session:
+        if template_id is not None:
+            exists = session.execute(
+                text("SELECT id FROM message_templates WHERE id = :id"), {"id": template_id}
+            ).fetchone()
+            if exists is None:
+                raise ServiceError("Plantilla no encontrada.", HTTPStatus.NOT_FOUND)
+        now = now_utc()
+        session.execute(text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('reminder_template_id', :val, :now)
+            ON CONFLICT (key) DO UPDATE SET value = :val, updated_at = :now
+        """), {"val": str(template_id) if template_id is not None else "", "now": now})
+    return {"template_id": template_id}
+
+
 def resolve_job_template_cv(
     session,
     industry: str | None,
     template_id: int | None = None,
     cv_file_id: int | None = None,
+    is_reminder: bool = False,
 ) -> tuple[dict | None, dict | None]:
     """Resuelve la plantilla y el CV efectivos para un envío o preview.
 
-    Prioridad: valor explícito del job → default del rubro (sector_defaults)
-    → default global (is_default = 1). Única fuente de verdad compartida por
-    el preview y el envío real: lo que se muestra es lo que sale.
+    Prioridad: plantilla de recordatorio (si es el 2.º mail y está configurada
+    en app_settings.reminder_template_id) → valor explícito del job → default
+    del rubro (sector_defaults) → default global (is_default = 1). Única fuente
+    de verdad compartida por el preview y el envío real: lo que se muestra es
+    lo que sale. El CV siempre sale por rubro.
 
     Devuelve (template_dict | None, cv_dict | None); cv_dict tiene
     id, original_name y file_path.
     """
     tmpl_row = None
-    if template_id:
+    if is_reminder:
+        reminder_id = get_reminder_template_id(session)
+        if reminder_id:
+            tmpl_row = session.execute(
+                text("SELECT * FROM message_templates WHERE id = :id"),
+                {"id": reminder_id},
+            ).fetchone()
+    if tmpl_row is None and template_id:
         tmpl_row = session.execute(
             text("SELECT * FROM message_templates WHERE id = :id"),
             {"id": template_id},
@@ -1758,6 +1810,15 @@ def resolve_job_template_cv(
         row_to_dict(tmpl_row) if tmpl_row else None,
         row_to_dict(cv_row) if cv_row else None,
     )
+
+
+def _reset_send_counter(session, contact_id: int) -> None:
+    """Reinicia el contador de envíos del contacto (los mails anteriores dejan
+    de contar para el límite) y limpia el reintento por rebote temporal."""
+    session.execute(text("""
+        UPDATE contacts SET send_counter_reset_at = :now, bounce_retry_count = 0
+        WHERE id = :id
+    """), {"now": now_utc(), "id": contact_id})
 
 
 def _auto_create_email_job(
@@ -1927,10 +1988,49 @@ def create_schedule(payload: dict) -> dict:
             "is_default": is_default, "now": now,
         })
         new_id = result.fetchone()[0]
+        rule_fields = _normalize_send_rule_fields(payload)
+        if rule_fields:
+            set_clause = ", ".join(f"{k} = :{k}" for k in rule_fields)
+            session.execute(
+                text(f"UPDATE delivery_schedules SET {set_clause} WHERE id = :id"),
+                {**rule_fields, "id": new_id},
+            )
         row = session.execute(
             text("SELECT * FROM delivery_schedules WHERE id = :id"), {"id": new_id}
         ).fetchone()
         return row_to_dict(row)
+
+
+def _normalize_send_rule_fields(payload: dict) -> dict:
+    """Valida los campos de reglas de envío de un cronograma.
+    send_weekdays usa la convención Python: 0 = lunes … 6 = domingo."""
+    out: dict = {}
+    if payload.get("max_sends_per_contact") is not None:
+        v = int(payload["max_sends_per_contact"])
+        if not 1 <= v <= 10:
+            raise ServiceError("El máximo de mails por contacto debe estar entre 1 y 10.")
+        out["max_sends_per_contact"] = v
+    if payload.get("min_days_between_sends") is not None:
+        v = int(payload["min_days_between_sends"])
+        if not 1 <= v <= 365:
+            raise ServiceError("Los días entre mails deben estar entre 1 y 365.")
+        out["min_days_between_sends"] = v
+    if "daily_limit" in payload:
+        v = payload["daily_limit"]
+        if v in (None, "", 0, "0"):
+            out["daily_limit"] = None  # automático
+        else:
+            v = int(v)
+            if not 1 <= v <= 200:
+                raise ServiceError("El límite diario debe estar entre 1 y 200 (o vacío = automático).")
+            out["daily_limit"] = v
+    if payload.get("send_weekdays") is not None:
+        raw = str(payload["send_weekdays"]).strip()
+        if not re.fullmatch(r"[0-6](,[0-6])*", raw):
+            raise ServiceError("Días de envío inválidos.")
+        days = sorted({int(x) for x in raw.split(",")})
+        out["send_weekdays"] = ",".join(str(d) for d in days)
+    return out
 
 
 def update_schedule(schedule_id: int, payload: dict) -> dict:
@@ -1949,6 +2049,7 @@ def update_schedule(schedule_id: int, payload: dict) -> dict:
             updates["start_hour_art"] = int(payload["start_hour_art"])
         if "end_hour_art" in payload:
             updates["end_hour_art"] = int(payload["end_hour_art"])
+        updates.update(_normalize_send_rule_fields(payload))
         if not updates:
             raise ServiceError("No hay campos para actualizar.")
         # Validar ventana si se modifican las horas
@@ -1960,7 +2061,10 @@ def update_schedule(schedule_id: int, payload: dict) -> dict:
             final_end = e_h if e_h is not None else int(current.get("end_hour_art", 18))
             if not (0 <= final_start < final_end <= 23):
                 raise ServiceError("Horas inválidas: start_hour_art debe ser menor a end_hour_art.")
-        _SCHEDULE_UPDATE_ALLOWED = frozenset({"name", "interval_minutes", "start_hour_art", "end_hour_art"})
+        _SCHEDULE_UPDATE_ALLOWED = frozenset({
+            "name", "interval_minutes", "start_hour_art", "end_hour_art",
+            "max_sends_per_contact", "min_days_between_sends", "daily_limit", "send_weekdays",
+        })
         set_clause, safe_updates = _build_set_clause(updates, _SCHEDULE_UPDATE_ALLOWED)
         session.execute(
             text(f"UPDATE delivery_schedules SET {set_clause} WHERE id = :id"),
@@ -1983,7 +2087,7 @@ def update_schedule(schedule_id: int, payload: dict) -> dict:
         base_now = now_art()
         pending_jobs = session.execute(text("""
             SELECT id FROM email_jobs
-            WHERE schedule_id = :sid AND status = 'pending'
+            WHERE schedule_id = :sid AND status = 'pending' AND NOT is_reminder
             ORDER BY scheduled_at ASC, id ASC
         """), {"sid": schedule_id}).fetchall()
         for idx, job_row in enumerate(pending_jobs):
@@ -1992,7 +2096,9 @@ def update_schedule(schedule_id: int, payload: dict) -> dict:
                 UPDATE email_jobs SET scheduled_at = :sat WHERE id = :jid
             """), {"sat": new_scheduled_at, "jid": job_row[0]})
 
-        return new_schedule
+    from modules import send_rules
+    send_rules.set_cached_rules(None)  # que la próxima lectura tome los valores nuevos
+    return new_schedule
 
 
 def set_default_schedule(schedule_id: int) -> list[dict]:
@@ -2009,7 +2115,10 @@ def set_default_schedule(schedule_id: int) -> list[dict]:
         rows = session.execute(
             text("SELECT * FROM delivery_schedules ORDER BY id ASC")
         ).fetchall()
-        return [row_to_dict(r) for r in rows]
+        result = [row_to_dict(r) for r in rows]
+    from modules import send_rules
+    send_rules.set_cached_rules(None)  # las reglas salen del cronograma por defecto
+    return result
 
 
 def delete_schedule(schedule_id: int) -> dict:
@@ -2130,247 +2239,313 @@ def delete_email_job(job_id: int) -> dict:
         return {"deleted": job_id}
 
 
-def process_pending_email_jobs() -> dict:
-    from modules import gmail_service
+def _today_start_utc() -> datetime:
+    """Medianoche de hoy en hora Argentina, expresada en UTC."""
+    art = now_art().replace(hour=0, minute=0, second=0, microsecond=0)
+    return art.astimezone(timezone.utc)
 
-    JOBS_PER_CYCLE = 25
-    DELAY_BETWEEN_SENDS = 2
-    MAX_RETRIES_PER_JOB = 3
 
-    # Antes de enviar, reubicar jobs vencidos al final de la cola
-    reschedule_overdue_jobs()
+def _first_slot_at_or_after(dt_utc: datetime, rules) -> datetime:
+    """Primer momento >= dt_utc dentro de la ventana horaria y en día de envío."""
+    slot = _next_slot_start_art(rules.start_hour, rules.end_hour, now=dt_utc.astimezone(ART_TZ))
+    return slot.astimezone(timezone.utc)
 
-    if not _is_sending_day(now_art()):
-        print("[email_jobs] Feriado o domingo — envíos suspendidos.")
-        return {"sent": 0, "failed": 0, "skipped": 0}
 
-    sent = 0
-    failed = 0
-    skipped = 0
+def _release_stuck_processing_jobs() -> None:
+    """Jobs reclamados por una corrida que murió (reinicio de Render) vuelven a la cola."""
+    with get_session() as s:
+        s.execute(text("""
+            UPDATE email_jobs SET status = 'pending', claimed_at = NULL
+            WHERE status = 'processing' AND sent_at IS NULL
+              AND COALESCE(claimed_at, created_at) < :limit
+        """), {"limit": now_utc() - timedelta(minutes=30)})
 
-    # Atomic claim: transiciona pending → processing en un solo UPDATE.
-    # FOR UPDATE SKIP LOCKED garantiza que llamadas concurrentes (scheduler + run-now)
-    # nunca procesen el mismo job dos veces — cada fila sólo puede ser reclamada una vez.
-    with get_session() as session:
-        claimed_rows = session.execute(text("""
-            UPDATE email_jobs SET status = 'processing'
-            WHERE id IN (
+
+def _claim_next_job() -> dict | None:
+    """Reclama UN job listo (pending → processing). SKIP LOCKED: dos corridas
+    simultáneas (scheduler + 'Enviar ahora') nunca toman el mismo job."""
+    with get_session() as s:
+        row = s.execute(text("""
+            UPDATE email_jobs SET status = 'processing', claimed_at = :now
+            WHERE id = (
                 SELECT id FROM email_jobs
                 WHERE status = 'pending' AND scheduled_at <= :now
-                ORDER BY scheduled_at ASC
-                LIMIT :limit
+                ORDER BY scheduled_at ASC, id ASC
+                LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
             RETURNING id
-        """), {"now": now_utc(), "limit": JOBS_PER_CYCLE}).fetchall()
+        """), {"now": now_utc()}).fetchone()
+        if row is None:
+            return None
+        job = s.execute(text("""
+            SELECT ej.id, ej.contact_id, ej.template_id, ej.cv_file_id, ej.schedule_id,
+                   ej.scheduled_at, ej.retry_count, ej.created_at, ej.is_reminder,
+                   c.email, c.name, c.company, c.industry, c.status AS contact_status,
+                   c.next_action AS contact_next_action, c.bounced_at, c.replied_at,
+                   c.reply_kind, c.alternative_email
+            FROM email_jobs ej LEFT JOIN contacts c ON ej.contact_id = c.id
+            WHERE ej.id = :id
+        """), {"id": row[0]}).fetchone()
+        return row_to_dict(job)
 
-        if not claimed_rows:
-            return {"sent": 0, "failed": 0, "skipped": 0}
 
-        claimed_ids = [r[0] for r in claimed_rows]
+def _return_job_to_queue(job_id: int, delay_minutes: int = 0) -> None:
+    """Devuelve el job a la cola sin contarlo como intento fallido."""
+    with get_session() as s:
+        s.execute(text("""
+            UPDATE email_jobs SET status = 'pending', claimed_at = NULL,
+                   scheduled_at = GREATEST(scheduled_at, :t)
+            WHERE id = :id
+        """), {"t": now_utc() + timedelta(minutes=delay_minutes), "id": job_id})
 
-        # Traer los datos completos de los jobs reclamados (con JOINs) en la misma sesión.
-        # bindparam expanding: SQLAlchemy expande la lista a parámetros posicionales.
-        jobs = session.execute(
-            text("""
-                SELECT ej.id, ej.contact_id, ej.template_id, ej.cv_file_id,
-                       ej.frequency_days, ej.scheduled_at, ej.schedule_id,
-                       ej.retry_count,
-                       c.email, c.name, c.company, c.industry,
-                       c.next_action AS contact_next_action, c.bounced_at,
-                       ds.name as schedule_name,
-                       ds.start_hour_art, ds.end_hour_art, ds.interval_minutes
-                FROM email_jobs ej
-                LEFT JOIN contacts c ON ej.contact_id = c.id
-                LEFT JOIN delivery_schedules ds ON ej.schedule_id = ds.id
-                WHERE ej.id IN :ids
-                ORDER BY ej.scheduled_at ASC
-            """).bindparams(bindparam("ids", expanding=True)),
-            {"ids": claimed_ids},
-        ).fetchall()
-    # La sesión hace commit aquí — los jobs están en 'processing' en DB.
 
-    # Procesar cada job con sesión independiente.
-    for job in jobs:
-        j = row_to_dict(job)
+def _mark_limit_reached(s, contact_id: int, max_sends: int) -> None:
+    """Llegó al máximo de envíos sin respuesta: sale de la cola, a revisión manual."""
+    res = s.execute(text("""
+        UPDATE contacts SET status = 'seguimiento', next_action = 'revisar_manual', updated_at = :now
+        WHERE id = :id AND next_action IN ('enviar', 'seguir')
+    """), {"now": now_utc(), "id": contact_id})
+    s.execute(text("""
+        UPDATE email_jobs SET status = 'cancelled', error_message = 'Límite de envíos'
+        WHERE contact_id = :id AND status = 'pending'
+    """), {"id": contact_id})
+    if res.rowcount:
+        insert_history(s, event_type="email.limit_reached", entity_type="contact",
+                       entity_id=str(contact_id),
+                       message=f"Recibió {max_sends} mails sin responder: pasa a revisión manual")
 
-        # Re-chequear estado del contacto: si rebotó o salió del circuito de
-        # envío después de encolarse, cancelar el job en vez de enviar.
-        contact_action = normalize_next_action(j.get("contact_next_action"))
-        if j.get("bounced_at") is not None or contact_action not in {"enviar", "seguir"}:
-            with get_session() as s:
+
+def _mark_needs_review(s, contact_id: int, why: str) -> None:
+    """Sale de la cola y va a Revisar (p. ej. auto-respuesta con otro mail)."""
+    s.execute(text("""
+        UPDATE contacts SET status = 'revisar', next_action = 'revisar', updated_at = :now
+        WHERE id = :id
+    """), {"now": now_utc(), "id": contact_id})
+    s.execute(text("""
+        UPDATE email_jobs SET status = 'cancelled', error_message = :e
+        WHERE contact_id = :id AND status = 'pending'
+    """), {"e": why[:500], "id": contact_id})
+    insert_history(s, event_type="contact.review", entity_type="contact",
+                   entity_id=str(contact_id), message=why)
+
+
+def _register_send_failure(j: dict, exc: Exception, max_retries: int = 3) -> None:
+    """Error no relacionado con el permiso de Gmail: reintento con espera
+    creciente (5, 15 y 45 min) y después 'failed'."""
+    err_msg = str(exc)[:500]
+    retry_count = int(j.get("retry_count") or 0)
+    try:
+        with get_session() as s:
+            if retry_count < max_retries:
+                delay_min = 5 * (3 ** retry_count)
                 s.execute(text("""
-                    UPDATE email_jobs SET status = 'cancelled', error_message = :err
+                    UPDATE email_jobs
+                    SET status = 'pending', claimed_at = NULL, retry_count = :rc,
+                        scheduled_at = :next_try, error_message = :err
                     WHERE id = :id
                 """), {
-                    "err": "Rebote previo" if j.get("bounced_at") else f"Contacto fuera de la cola ({contact_action or 'sin acción'})",
-                    "id": j["id"],
+                    "rc": retry_count + 1,
+                    "next_try": now_utc() + timedelta(minutes=delay_min),
+                    "err": err_msg, "id": j["id"],
                 })
-            skipped += 1
-            print(f"[email_jobs] Job {j['id']} cancelado — contacto no enviable ({j.get('email')})")
-            continue
-
-        # Validación de ventana horaria ART: usamos la hora del scheduled_at original
-        # para que jobs que debían enviarse durante la ventana se procesen aunque el
-        # scheduler haya estado dormido (cold start de Render).
-        if j.get("schedule_id") is not None and j.get("start_hour_art") is not None:
-            s_h = int(j["start_hour_art"])
-            e_h = int(j["end_hour_art"])
-            sched_utc = parse_iso_datetime(j["scheduled_at"])
-            sched_art_hour = (
-                sched_utc.astimezone(ART_TZ).hour if sched_utc else now_art().hour
-            )
-
-            if not (s_h <= sched_art_hour < e_h):
-                next_slot_utc = _next_slot_start_art(s_h, e_h).astimezone(timezone.utc)
-                with get_session() as s:
-                    s.execute(text(
-                        "UPDATE email_jobs SET status = 'pending', scheduled_at = :t WHERE id = :id"
-                    ), {"t": next_slot_utc, "id": j["id"]})
-                skipped += 1
-                print(
-                    f"[email_jobs] Job {j['id']} fuera de ventana "
-                    f"({s_h}:00–{e_h}:00 ART) — reprogramado para {next_slot_utc.isoformat()}"
-                )
-                continue
-
-        try:
-            # Plantilla y CV: explícito del job o automático por rubro
-            # (misma resolución que el preview — lo que se ve es lo que sale)
-            with get_session() as s:
-                tmpl, cv_info = resolve_job_template_cv(
-                    s, j.get("industry"), j.get("template_id"), j.get("cv_file_id")
-                )
-
-            cv_bytes: bytes | None = None
-            cv_filename = cv_info.get("original_name") if cv_info else None
-            if cv_info and cv_info.get("file_path"):
-                from modules import supabase_storage
-                cv_bytes = supabase_storage.download(cv_info["file_path"])
-
-            contact = {"name": j["name"], "company": j["company"], "email": j["email"]}
-            if tmpl:
-                rendered = render_template(tmpl, contact)
+                print(f"[email_jobs] Fallo job {j['id']} ({j.get('email')}): {err_msg} "
+                      f"— reintento {retry_count + 1}/{max_retries} en {delay_min} min")
             else:
-                rendered = {
-                    "subject": f"Postulacion y CV - {j['company'] or j['email']}",
-                    "body": f"{j['name'] or 'Hola'},\n\nTe comparto mi CV.\n\nGracias,\nGabriel",
-                }
+                s.execute(text("""
+                    UPDATE email_jobs SET status = 'failed', error_message = :err WHERE id = :id
+                """), {"err": err_msg, "id": j["id"]})
+                print(f"[email_jobs] Fallo definitivo job {j['id']} ({j.get('email')}) "
+                      f"tras {retry_count} reintentos: {err_msg}")
+    except Exception as db_exc:
+        print(f"[email_jobs] No se pudo registrar fallo en DB: {db_exc}")
 
-            send_result = gmail_service.send_email(
-                to=j["email"],
-                subject=rendered["subject"],
-                body=rendered["body"],
-                cv_bytes=cv_bytes,
-                cv_filename=cv_filename,
+
+def _process_one_job(j: dict, rules) -> str:
+    """Evalúa las reglas y, si corresponde, envía el job.
+    Devuelve 'sent' | 'skipped' | 'failed' | 'gmail_paused'."""
+    from modules import gmail_service, send_rules
+
+    now = now_utc()
+    with get_session() as s:
+        stats = send_rules.contact_stats(s, j["contact_id"], j.get("email"), _today_start_utc())
+    contact = {
+        "next_action": normalize_next_action(j.get("contact_next_action")),
+        "status": normalize_status(j.get("contact_status")),
+        "bounced_at": j.get("bounced_at"),
+        "replied_at": j.get("replied_at"),
+        "reply_kind": j.get("reply_kind"),
+        "alternative_email": j.get("alternative_email"),
+        "email": j.get("email"),
+    }
+    verdict = send_rules.evaluate_send(contact, j, stats, rules, now)
+
+    if not verdict.ok:
+        with get_session() as s:
+            if verdict.retry_after:
+                s.execute(text("""
+                    UPDATE email_jobs SET status = 'pending', claimed_at = NULL, scheduled_at = :t
+                    WHERE id = :id
+                """), {"t": _first_slot_at_or_after(verdict.retry_after, rules), "id": j["id"]})
+            else:
+                s.execute(text("""
+                    UPDATE email_jobs SET status = 'cancelled', error_message = :e WHERE id = :id
+                """), {"e": f"Regla de envío: {verdict.reason}", "id": j["id"]})
+                if verdict.reason == "limite":
+                    _mark_limit_reached(s, j["contact_id"], rules.max_sends)
+                elif verdict.reason == "mail_alternativo":
+                    _mark_needs_review(s, j["contact_id"],
+                                       "Auto-respuesta con otro mail de contacto: revisar a mano")
+        print(f"[email_jobs] Job {j['id']} no sale ({verdict.reason}) — {j.get('email')}")
+        return "skipped"
+
+    try:
+        # Plantilla y CV: explícito del job o automático por rubro (misma
+        # resolución que el preview — lo que se ve es lo que sale).
+        with get_session() as s:
+            tmpl, cv_info = resolve_job_template_cv(
+                s, j.get("industry"), j.get("template_id"), j.get("cv_file_id"),
+                is_reminder=bool(j.get("is_reminder")),
             )
+        cv_bytes: bytes | None = None
+        cv_filename = cv_info.get("original_name") if cv_info else None
+        if cv_info and cv_info.get("file_path"):
+            from modules import supabase_storage
+            cv_bytes = supabase_storage.download(cv_info["file_path"])
 
-            with get_session() as s:
-                # Sellar la plantilla/CV que realmente se usaron (los jobs
-                # automáticos tienen NULL): las estadísticas por plantilla
-                # cuentan sobre lo efectivamente enviado.
-                s.execute(text("""
-                    UPDATE email_jobs SET status = 'sent', sent_at = :now,
-                        gmail_message_id = :msg_id, thread_id = :thread_id,
-                        template_id = :used_tmpl, cv_file_id = :used_cv
-                    WHERE id = :id
-                """), {
-                    "now": now_utc(), "msg_id": send_result["id"],
-                    "thread_id": send_result.get("thread_id"),
-                    "used_tmpl": tmpl["id"] if tmpl else None,
-                    "used_cv": cv_info["id"] if cv_info else None,
-                    "id": j["id"],
-                })
+        mail_contact = {"name": j["name"], "company": j["company"], "email": j["email"]}
+        if tmpl:
+            rendered = render_template(tmpl, mail_contact)
+        else:
+            rendered = {
+                "subject": f"Postulacion y CV - {j['company'] or j['email']}",
+                "body": f"{j['name'] or 'Hola'},\n\nTe comparto mi CV.\n\nGracias,\nGabriel",
+            }
+        send_result = gmail_service.send_email(
+            to=j["email"],
+            subject=rendered["subject"],
+            body=rendered["body"],
+            cv_bytes=cv_bytes,
+            cv_filename=cv_filename,
+        )
+    except gmail_service.GmailAuthError as exc:
+        # Permiso de Gmail vencido o revocado: pausa, no es un fallo del job.
+        _return_job_to_queue(j["id"])
+        gmail_service.set_auth_state(False, str(exc))
+        print(f"[email_jobs] Gmail sin permiso — cola en pausa: {exc}")
+        return "gmail_paused"
+    except gmail_service.GmailTemporaryError as exc:
+        _return_job_to_queue(j["id"], delay_minutes=15)
+        print(f"[email_jobs] Gmail con falla temporal — se reintenta en 15 min: {exc}")
+        return "gmail_paused"
+    except Exception as exc:
+        _register_send_failure(j, exc)
+        return "failed"
 
-                # Cola circular: siempre crear nuevo job al final de la cola
-                if j.get("schedule_id") and j.get("interval_minutes"):
-                    max_row = s.execute(text("""
-                        SELECT MAX(scheduled_at) FROM email_jobs
-                        WHERE schedule_id = :sid AND status = 'pending'
-                    """), {"sid": j["schedule_id"]}).fetchone()
-                    max_sched = max_row[0] if max_row and max_row[0] else None
-                    if max_sched is not None:
-                        if hasattr(max_sched, "tzinfo") and max_sched.tzinfo is None:
-                            max_sched = max_sched.replace(tzinfo=timezone.utc)
-                        next_scheduled = max_sched + timedelta(minutes=int(j["interval_minutes"]))
-                    else:
-                        sched_row = s.execute(
-                            text("SELECT * FROM delivery_schedules WHERE id = :id"),
-                            {"id": j["schedule_id"]},
-                        ).fetchone()
-                        next_scheduled = (
-                            calc_job_scheduled_at(row_to_dict(sched_row), 0)
-                            if sched_row
-                            else datetime.now(timezone.utc) + timedelta(days=3)
-                        )
-                else:
-                    next_scheduled = datetime.now(timezone.utc) + timedelta(days=3)
+    with get_session() as s:
+        # Sellar la plantilla/CV que realmente se usaron (los jobs automáticos
+        # tienen NULL): las estadísticas por plantilla cuentan lo enviado.
+        s.execute(text("""
+            UPDATE email_jobs SET status = 'sent', sent_at = :now, claimed_at = NULL,
+                gmail_message_id = :msg_id, thread_id = :thread_id,
+                template_id = :used_tmpl, cv_file_id = :used_cv
+            WHERE id = :id
+        """), {
+            "now": now, "msg_id": send_result["id"],
+            "thread_id": send_result.get("thread_id"),
+            "used_tmpl": tmpl["id"] if tmpl else None,
+            "used_cv": cv_info["id"] if cv_info else None,
+            "id": j["id"],
+        })
 
-                s.execute(text("""
-                    INSERT INTO email_jobs (contact_id, template_id, cv_file_id,
-                        frequency_days, schedule_id, scheduled_at, status, created_at)
-                    VALUES (:contact_id, :template_id, :cv_file_id,
-                        0, :schedule_id, :scheduled_at, 'pending', :now)
-                """), {
-                    "contact_id": j["contact_id"], "template_id": j["template_id"],
-                    "cv_file_id": j["cv_file_id"], "schedule_id": j.get("schedule_id"),
-                    "scheduled_at": next_scheduled, "now": now_utc(),
-                })
-                follow_up_art = next_scheduled.astimezone(ART_TZ).date().isoformat()
-                sent_now = now_utc()
-                s.execute(text("""
-                    UPDATE contacts
-                    SET follow_up_date = :fdate, last_sent_at = :sent_now, updated_at = :now
-                    WHERE id = :id
-                """), {"fdate": follow_up_art, "sent_now": sent_now, "now": sent_now, "id": j["contact_id"]})
-                _check_and_advance_cycle(s)
-                insert_history(s, event_type="email.sent", entity_type="contact",
-                               entity_id=str(j["contact_id"]),
-                               message=f"Email enviado a {j['email']}")
-            sent += 1
-            print(f"[email_jobs] Enviado a {j['email']} (job {j['id']})")
+        # En vez de la vieja cola circular: como mucho UN recordatorio.
+        follow_up_art = None
+        if stats["sends"] + 1 < rules.max_sends:
+            next_at = _first_slot_at_or_after(now + timedelta(days=rules.min_days_between), rules)
+            s.execute(text("""
+                INSERT INTO email_jobs (contact_id, template_id, cv_file_id, frequency_days,
+                    schedule_id, scheduled_at, status, created_at, is_reminder)
+                VALUES (:contact_id, NULL, NULL, 0, :schedule_id, :scheduled_at,
+                    'pending', :now, TRUE)
+            """), {
+                "contact_id": j["contact_id"], "schedule_id": j.get("schedule_id"),
+                "scheduled_at": next_at, "now": now,
+            })
+            follow_up_art = next_at.astimezone(ART_TZ).date().isoformat()
+        else:
+            _mark_limit_reached(s, j["contact_id"], rules.max_sends)
 
-        except Exception as exc:
-            err_msg = str(exc)[:500]
-            retry_count = int(j.get("retry_count") or 0)
-            try:
-                with get_session() as s:
-                    if retry_count < MAX_RETRIES_PER_JOB:
-                        # Reintento automático con backoff: 5, 15, 45 minutos
-                        delay_min = 5 * (3 ** retry_count)
-                        next_try = datetime.now(timezone.utc) + timedelta(minutes=delay_min)
-                        s.execute(text("""
-                            UPDATE email_jobs
-                            SET status = 'pending', retry_count = :rc,
-                                scheduled_at = :next_try, error_message = :err
-                            WHERE id = :id
-                        """), {
-                            "rc": retry_count + 1, "next_try": next_try,
-                            "err": err_msg, "id": j["id"],
-                        })
-                        print(
-                            f"[email_jobs] Fallo job {j['id']} ({j.get('email')}): {err_msg} "
-                            f"— reintento {retry_count + 1}/{MAX_RETRIES_PER_JOB} en {delay_min} min"
-                        )
-                    else:
-                        s.execute(text("""
-                            UPDATE email_jobs SET status = 'failed', error_message = :err WHERE id = :id
-                        """), {"err": err_msg, "id": j["id"]})
-                        print(
-                            f"[email_jobs] Fallo definitivo job {j['id']} ({j.get('email')}) "
-                            f"tras {retry_count} reintentos: {err_msg}"
-                        )
-            except Exception as db_exc:
-                print(f"[email_jobs] No se pudo registrar fallo en DB: {db_exc}")
-            failed += 1
+        s.execute(text("""
+            UPDATE contacts
+            SET last_sent_at = :now, updated_at = :now,
+                follow_up_date = COALESCE(:fdate, follow_up_date)
+            WHERE id = :id
+        """), {"fdate": follow_up_art, "now": now, "id": j["contact_id"]})
+        _check_and_advance_cycle(s)
+        kind = "Recordatorio" if j.get("is_reminder") else "Email"
+        insert_history(s, event_type="email.sent", entity_type="contact",
+                       entity_id=str(j["contact_id"]),
+                       message=f"{kind} enviado a {j['email']}")
+    print(f"[email_jobs] {kind} enviado a {j['email']} (job {j['id']})")
+    return "sent"
 
-        time.sleep(DELAY_BETWEEN_SENDS)
 
-    print(
-        f"[email_jobs] Ciclo — enviados: {sent}, fallidos: {failed}, "
-        f"fuera de ventana: {skipped}, hora ART: {now_art().strftime('%H:%M')}"
-    )
-    return {"sent": sent, "failed": failed, "skipped": skipped}
+def process_pending_email_jobs() -> dict:
+    """Una corrida del envío automático (cada 10 min y botón 'Enviar ahora').
+
+    Reglas de ritmo: solo en días y horario del cronograma por defecto, como
+    mucho `daily_limit` mails por día (hora Argentina), nunca dos envíos a
+    menos de `interval_minutes` y como mucho UN envío por corrida — así un
+    cold start de Render no larga una ráfaga de mails atrasados. Si Gmail no
+    está disponible, la cola se pausa sin tocar ningún job.
+    """
+    from modules import gmail_service, send_rules
+
+    _release_stuck_processing_jobs()
+    reschedule_overdue_jobs()
+
+    with get_session() as s:
+        rules = send_rules.load_rules(s)
+        sent_today, last_sent = s.execute(text(
+            "SELECT COUNT(*), MAX(sent_at) FROM email_jobs WHERE sent_at >= :t0"
+        ), {"t0": _today_start_utc()}).fetchone()
+    sent_today = int(sent_today or 0)
+    now_local = now_art()
+
+    if not _is_sending_day(now_local):
+        return {"sent": 0, "paused": "dia_no_habil"}
+    if not (rules.start_hour <= now_local.hour < rules.end_hour):
+        return {"sent": 0, "paused": "fuera_de_horario"}
+    if sent_today >= rules.daily_limit:
+        return {"sent": 0, "paused": "tope_diario", "sent_today": sent_today}
+    if last_sent is not None:
+        if last_sent.tzinfo is None:
+            last_sent = last_sent.replace(tzinfo=timezone.utc)
+        if now_utc() - last_sent < timedelta(minutes=rules.interval_minutes):
+            return {"sent": 0, "paused": "ritmo"}
+
+    state = gmail_service.auth_check()  # 'ok' | 'temporal' | 'desconectado'
+    if state != "ok":
+        print(f"[email_jobs] Envío en pausa: Gmail {state}")
+        return {"sent": 0, "paused": f"gmail_{state}"}
+
+    result = {"sent": 0, "skipped": 0, "failed": 0}
+    # Hasta 15 jobs salteados por las reglas, pero como mucho 1 envío real.
+    for _ in range(15):
+        job = _claim_next_job()
+        if job is None:
+            break
+        outcome = _process_one_job(job, rules)
+        if outcome == "gmail_paused":
+            result["paused"] = "gmail"
+            break
+        result[outcome] += 1
+        if outcome != "skipped":
+            break
+
+    print(f"[email_jobs] Corrida — {result} · hoy: {sent_today + result['sent']}/"
+          f"{rules.daily_limit} · hora ART: {now_local.strftime('%H:%M')}")
+    return result
 
 
 
@@ -2386,7 +2561,7 @@ def get_email_preview(contact_id: int) -> dict:
         contact = row_to_dict(row)
 
         job_row = session.execute(text("""
-            SELECT ej.id, ej.template_id, ej.cv_file_id, ej.scheduled_at
+            SELECT ej.id, ej.template_id, ej.cv_file_id, ej.scheduled_at, ej.is_reminder
             FROM email_jobs ej
             WHERE ej.contact_id = :id AND ej.status = 'pending'
             ORDER BY ej.scheduled_at ASC LIMIT 1
@@ -2395,16 +2570,19 @@ def get_email_preview(contact_id: int) -> dict:
         job_template_id = None
         job_cv_file_id = None
         job_scheduled_at = None
+        job_is_reminder = False
         if job_row:
             j = row_to_dict(job_row)
             job_scheduled_at = j.get("scheduled_at")
+            job_is_reminder = bool(j.get("is_reminder"))
             job_template_id = j.get("template_id")
             job_cv_file_id = j.get("cv_file_id")
 
         # Misma resolución que el envío real (resolve_job_template_cv):
         # explícito del job → default del rubro → default global
         tmpl, cv_row = resolve_job_template_cv(
-            session, contact.get("industry"), job_template_id, job_cv_file_id
+            session, contact.get("industry"), job_template_id, job_cv_file_id,
+            is_reminder=job_is_reminder,
         )
         cv_info = {"id": cv_row["id"], "name": cv_row["original_name"]} if cv_row else None
 
@@ -2428,6 +2606,7 @@ def get_email_preview(contact_id: int) -> dict:
         "body": rendered["body"],
         "cv": cv_info,
         "scheduled_at": sched_str,
+        "is_reminder": job_is_reminder,
     }
 
 
@@ -2495,11 +2674,16 @@ def get_cycle_info() -> dict:
 
 
 def backfill_missing_email_jobs() -> int:
-    """Crea jobs pendientes para contactos con next_action='enviar' sin job en cola.
+    """Crea el job que falta para contactos con next_action='enviar' sin job en cola.
 
-    Se llama al arrancar el servidor y desde el scheduler cada hora para recuperar
-    contactos que quedaron sin job (por ejemplo, tras una caída del backend).
+    Se llama al arrancar el servidor y cada hora, para recuperar contactos que
+    quedaron sin job (por ejemplo, tras una caída del backend). Respeta las
+    reglas de envío: quien ya llegó al máximo pasa a revisión manual en vez de
+    recibir otro job, y el recordatorio se programa recién a los
+    `min_days_between` días del último envío.
     """
+    from modules import send_rules
+
     with get_session() as session:
         sched_row = session.execute(
             text("SELECT * FROM delivery_schedules WHERE is_default = 1 LIMIT 1")
@@ -2508,74 +2692,85 @@ def backfill_missing_email_jobs() -> int:
             return 0
         schedule = row_to_dict(sched_row)
         schedule_id = schedule["id"]
+        rules = send_rules.load_rules(session)
 
         # 'processing' cuenta como job vivo: si el contacto está siendo enviado
-        # en este momento, la cola circular ya le creará su próximo job — crear
-        # otro acá duplicaría sus envíos de forma permanente.
+        # en este momento, el envío mismo crea su recordatorio — crear otro acá
+        # lo duplicaría.
         contacts = session.execute(text("""
-            SELECT c.id FROM contacts c
+            SELECT c.id,
+                   (SELECT COUNT(*) FROM email_jobs s
+                     WHERE s.contact_id = c.id AND s.status = 'sent' AND s.sent_at IS NOT NULL
+                       AND (c.send_counter_reset_at IS NULL OR s.sent_at > c.send_counter_reset_at)
+                   ) AS sends,
+                   (SELECT MAX(s.sent_at) FROM email_jobs s
+                     WHERE s.contact_id = c.id AND s.status = 'sent' AND s.sent_at IS NOT NULL
+                       AND (c.send_counter_reset_at IS NULL OR s.sent_at > c.send_counter_reset_at)
+                   ) AS last_sent
+            FROM contacts c
             WHERE c.next_action = 'enviar'
-            AND NOT EXISTS (
-                SELECT 1 FROM email_jobs ej
-                WHERE ej.contact_id = c.id AND ej.status IN ('pending', 'processing')
-            )
+              AND c.bounced_at IS NULL
+              AND COALESCE(lower(c.status), '') NOT IN ('sacar', 'portal')
+              AND NOT EXISTS (
+                  SELECT 1 FROM email_jobs ej
+                  WHERE ej.contact_id = c.id AND ej.status IN ('pending', 'processing')
+              )
             ORDER BY c.id ASC
         """)).fetchall()
 
         if not contacts:
             return 0
 
-        # El tail es el MAX(scheduled_at) de los jobs pending actuales para este schedule
+        # El tail es el MAX(scheduled_at) de los jobs pending "de primera vuelta"
+        # (los recordatorios a 30 días no cuentan: si no, todo lo nuevo
+        # quedaría detrás de ellos).
         max_row = session.execute(text("""
             SELECT MAX(scheduled_at) FROM email_jobs
-            WHERE schedule_id = :sid AND status = 'pending'
+            WHERE schedule_id = :sid AND status = 'pending' AND NOT is_reminder
         """), {"sid": schedule_id}).fetchone()
         tail = max_row[0] if max_row and max_row[0] else None
-        if tail is not None and hasattr(tail, "tzinfo") and tail.tzinfo is None:
+        if tail is not None and tail.tzinfo is None:
             tail = tail.replace(tzinfo=timezone.utc)
 
-        interval = max(1, int(schedule.get("interval_minutes") or 20))
+        interval = rules.interval_minutes
         created = 0
+        limited = 0
         now = now_utc()
 
-        for (contact_id,) in contacts:
-            # Calcular el slot para este job
-            if tail is None:
-                tail = calc_job_scheduled_at(schedule, 0)
-            else:
-                tail = tail + timedelta(minutes=interval)
-                # Si el tail cayó fuera de la ventana horaria, avanzar al día siguiente
-                tail_art = tail.astimezone(ART_TZ)
-                end_h = int(schedule.get("end_hour_art") or 17)
-                if tail_art.hour >= end_h:
-                    next_day = _next_working_day(tail_art)
-                    start_h = int(schedule.get("start_hour_art") or 8)
-                    tail = next_day.replace(hour=start_h, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        for row in contacts:
+            contact_id, sends, last_sent = row[0], int(row[1] or 0), row[2]
+            if sends >= rules.max_sends:
+                _mark_limit_reached(session, contact_id, rules.max_sends)
+                limited += 1
+                continue
+            is_reminder = sends >= 1
 
-            _auto_create_email_job(
-                session,
-                contact_id=contact_id,
-                next_action="enviar",
-                schedule_id=schedule_id,
-                job_index=0,
-            )
-            # Reemplazar el scheduled_at que puso _auto_create_email_job por el tail correcto
-            session.execute(text("""
-                UPDATE email_jobs SET scheduled_at = :t
-                WHERE contact_id = :cid AND status = 'pending'
-                AND scheduled_at = (
-                    SELECT MAX(scheduled_at) FROM email_jobs
-                    WHERE contact_id = :cid AND status = 'pending'
+            if is_reminder and last_sent is not None:
+                if last_sent.tzinfo is None:
+                    last_sent = last_sent.replace(tzinfo=timezone.utc)
+                # El recordatorio va en su fecha, sin mover el tail de la cola.
+                slot = _first_slot_at_or_after(
+                    max(now, last_sent + timedelta(days=rules.min_days_between)), rules
                 )
-            """), {"t": tail, "cid": contact_id})
+            else:
+                if tail is None:
+                    tail = calc_job_scheduled_at(schedule, 0)
+                else:
+                    tail = _first_slot_at_or_after(tail + timedelta(minutes=interval), rules)
+                slot = tail
 
-            follow_up_art = tail.astimezone(ART_TZ).date().isoformat()
+            session.execute(text("""
+                INSERT INTO email_jobs (contact_id, template_id, cv_file_id, frequency_days,
+                    schedule_id, scheduled_at, status, created_at, is_reminder)
+                VALUES (:cid, NULL, NULL, 0, :sid, :t, 'pending', :now, :rem)
+            """), {"cid": contact_id, "sid": schedule_id, "t": slot, "now": now,
+                   "rem": is_reminder})
             session.execute(text("""
                 UPDATE contacts SET follow_up_date = :fdate, updated_at = :now WHERE id = :id
-            """), {"fdate": follow_up_art, "now": now, "id": contact_id})
+            """), {"fdate": slot.astimezone(ART_TZ).date().isoformat(), "now": now, "id": contact_id})
             created += 1
 
-    print(f"[backfill] {created} jobs creados para contactos sin job pendiente.")
+    print(f"[backfill] {created} jobs creados; {limited} contactos llegaron al límite de envíos.")
     return created
 
 
@@ -2601,6 +2796,7 @@ def reschedule_overdue_jobs() -> int:
             FROM email_jobs ej
             JOIN delivery_schedules ds ON ej.schedule_id = ds.id
             WHERE ej.status = 'pending' AND ej.scheduled_at < :threshold
+              AND NOT ej.is_reminder
             ORDER BY ej.schedule_id, ej.id ASC
         """), {"threshold": threshold}).fetchall()
 
@@ -2622,6 +2818,7 @@ def reschedule_overdue_jobs() -> int:
                 max_row = session.execute(text("""
                     SELECT MAX(scheduled_at) FROM email_jobs
                     WHERE schedule_id = :sid AND status = 'pending' AND scheduled_at >= :threshold
+                      AND NOT is_reminder
                 """), {"sid": sid, "threshold": threshold}).fetchone()
                 max_sched = max_row[0] if max_row and max_row[0] else None
                 if max_sched is not None:

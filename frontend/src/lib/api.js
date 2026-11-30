@@ -22,7 +22,7 @@ export function apiFetch(url, options = {}) {
   return fetch(url, { ...options, headers });
 }
 
-async function getJson(path) {
+export async function getJson(path) {
   const res = await apiFetch(`${API_BASE}${path}`);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));

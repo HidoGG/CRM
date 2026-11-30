@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { API_BASE, apiFetch } from '../lib/api';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { WEEKDAYS, DEFAULT_WEEKDAYS, describeWeekdays, parseWeekdays, serializeWeekdays } from '../lib/weekdays';
 
 function formatWindow(startH, endH) {
   const pad = h => String(h).padStart(2, '0');
@@ -12,7 +13,14 @@ function slotsPerDay(startH, endH, interval) {
   return interval > 0 ? Math.floor(windowMins / interval) : 0;
 }
 
-const emptyForm = { name: '', interval_minutes: 30, start_hour_art: 8, end_hour_art: 18 };
+const emptyForm = {
+  name: '', interval_minutes: 30, start_hour_art: 8, end_hour_art: 18,
+  max_sends_per_contact: 2, min_days_between_sends: 30, daily_limit: '', send_weekdays: DEFAULT_WEEKDAYS,
+};
+
+function effectiveDailyLimit(s) {
+  return s.daily_limit ? Number(s.daily_limit) : slotsPerDay(Number(s.start_hour_art), Number(s.end_hour_art), Number(s.interval_minutes));
+}
 
 export function SchedulesView({ schedules, onRefresh }) {
   const [editing, setEditing]         = useState(null);
@@ -24,7 +32,13 @@ export function SchedulesView({ schedules, onRefresh }) {
   function openNew() { setForm(emptyForm); setEditing('new'); setError(''); }
 
   function openEdit(s) {
-    setForm({ name: s.name, interval_minutes: s.interval_minutes, start_hour_art: s.start_hour_art, end_hour_art: s.end_hour_art });
+    setForm({
+      name: s.name, interval_minutes: s.interval_minutes, start_hour_art: s.start_hour_art, end_hour_art: s.end_hour_art,
+      max_sends_per_contact: s.max_sends_per_contact ?? 2,
+      min_days_between_sends: s.min_days_between_sends ?? 30,
+      daily_limit: s.daily_limit ?? '',
+      send_weekdays: s.send_weekdays || DEFAULT_WEEKDAYS,
+    });
     setEditing(s);
     setError('');
   }
@@ -33,12 +47,21 @@ export function SchedulesView({ schedules, onRefresh }) {
 
   function field(key) { return e => setForm(f => ({ ...f, [key]: e.target.value })); }
 
+  function toggleDay(day) {
+    setForm(f => {
+      const days = f.send_weekdays ? parseWeekdays(f.send_weekdays) : [];
+      const next = days.includes(day) ? days.filter(d => d !== day) : [...days, day];
+      return { ...f, send_weekdays: serializeWeekdays(next) };
+    });
+  }
+
   async function save() {
     if (!form.name.trim()) { setError('El nombre es obligatorio.'); return; }
     if (Number(form.start_hour_art) >= Number(form.end_hour_art)) {
       setError('La hora de inicio debe ser menor a la de fin.');
       return;
     }
+    if (!form.send_weekdays) { setError('Elegí al menos un día de envío.'); return; }
     setSaving(true);
     setError('');
     try {
@@ -47,6 +70,11 @@ export function SchedulesView({ schedules, onRefresh }) {
         interval_minutes: Number(form.interval_minutes),
         start_hour_art: Number(form.start_hour_art),
         end_hour_art: Number(form.end_hour_art),
+        max_sends_per_contact: Number(form.max_sends_per_contact),
+        min_days_between_sends: Number(form.min_days_between_sends),
+        // vacío = automático (según ventana e intervalo)
+        daily_limit: form.daily_limit === '' || Number(form.daily_limit) === 0 ? null : Number(form.daily_limit),
+        send_weekdays: form.send_weekdays,
       });
       const url    = editing === 'new' ? `${API_BASE}/schedules` : `${API_BASE}/schedules/${editing.id}`;
       const method = editing === 'new' ? 'POST' : 'PUT';
@@ -174,6 +202,75 @@ export function SchedulesView({ schedules, onRefresh }) {
               </div>
             </div>
 
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+              <div className="detail-field">
+                <span>Máximo de mails por contacto</span>
+                <input
+                  type="number" min="1" max="10"
+                  value={form.max_sends_per_contact}
+                  onChange={field('max_sends_per_contact')}
+                  aria-label="Máximo de mails por contacto"
+                />
+                <small style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>
+                  Si no responde después de estos mails, pasa a revisión manual
+                </small>
+              </div>
+              <div className="detail-field">
+                <span>Días hasta el recordatorio</span>
+                <input
+                  type="number" min="1" max="365"
+                  value={form.min_days_between_sends}
+                  onChange={field('min_days_between_sends')}
+                  aria-label="Días entre el primer mail y el recordatorio"
+                />
+                <small style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>
+                  Espera mínima entre un mail y el siguiente
+                </small>
+              </div>
+              <div className="detail-field">
+                <span>Límite de mails por día</span>
+                <input
+                  type="number" min="0" max="200"
+                  placeholder={`Automático: ${slotsPerDay(Number(form.start_hour_art), Number(form.end_hour_art), Number(form.interval_minutes))}`}
+                  value={form.daily_limit}
+                  onChange={field('daily_limit')}
+                  aria-label="Límite de mails por día"
+                />
+                <small style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>
+                  Vacío = lo que entra en la ventana
+                </small>
+              </div>
+            </div>
+
+            <div className="detail-field">
+              <span>Días de envío</span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }} role="group" aria-label="Días de envío">
+                {WEEKDAYS.map(d => {
+                  const on = Boolean(form.send_weekdays) && parseWeekdays(form.send_weekdays).includes(d.value);
+                  return (
+                    <button
+                      key={d.value}
+                      type="button"
+                      onClick={() => toggleDay(d.value)}
+                      aria-pressed={on}
+                      aria-label={`Enviar los ${d.long}`}
+                      style={{
+                        padding: '6px 12px', borderRadius: 999, fontSize: '0.84rem', fontWeight: 600, cursor: 'pointer',
+                        border: `1px solid ${on ? 'var(--accent)' : 'var(--border)'}`,
+                        background: on ? 'var(--accent-subtle)' : 'transparent',
+                        color: on ? 'var(--accent)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {d.short}
+                    </button>
+                  );
+                })}
+              </div>
+              <small style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>
+                Los feriados nacionales se saltean siempre.
+              </small>
+            </div>
+
             {/* Vista previa en tiempo real */}
             {previewReady && (
               <div
@@ -185,8 +282,11 @@ export function SchedulesView({ schedules, onRefresh }) {
                 cada <strong style={{ color: 'var(--text-primary)' }}>{form.interval_minutes} min</strong>{' '}→{' '}
                 máximo{' '}
                 <strong style={{ color: 'var(--text-primary)' }}>
-                  {slotsPerDay(Number(form.start_hour_art), Number(form.end_hour_art), Number(form.interval_minutes))} envíos/día
+                  {effectiveDailyLimit(form)} envíos/día
                 </strong>
+                {' '}· {form.send_weekdays ? describeWeekdays(form.send_weekdays) : 'ningún día'} · cada contacto recibe como máximo{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>{form.max_sends_per_contact} mails</strong>
+                {Number(form.max_sends_per_contact) > 1 && <> (el siguiente, a los {form.min_days_between_sends} días)</>}
               </div>
             )}
 
@@ -250,8 +350,12 @@ export function SchedulesView({ schedules, onRefresh }) {
                       Cada{' '}
                       <strong style={{ color: 'var(--text-primary)' }}>{s.interval_minutes} min</strong>
                     </span>
+                    <span>
+                      <strong style={{ color: 'var(--text-primary)' }}>{describeWeekdays(s.send_weekdays)}</strong>
+                    </span>
                     <span style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>
-                      ≤ {slotsPerDay(s.start_hour_art, s.end_hour_art, s.interval_minutes)} envíos/día
+                      ≤ {effectiveDailyLimit(s)} envíos/día · máx. {s.max_sends_per_contact ?? 2} mails por contacto
+                      {(s.max_sends_per_contact ?? 2) > 1 && ` (recordatorio a los ${s.min_days_between_sends ?? 30} días)`}
                     </span>
                   </div>
                 </div>

@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { API_BASE, apiFetch } from '../lib/api';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { API_BASE, apiFetch, getJson } from '../lib/api';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SectorDefaultsPanel } from '../components/SectorDefaultsPanel';
 
@@ -9,6 +10,35 @@ export function TemplatesView({ templates, onRefresh }) {
   const [saving, setSaving]         = useState(false);
   const [error, setError]           = useState('');
   const [confirmDelete, setConfirmDelete] = useState(null);
+  const queryClient = useQueryClient();
+  // Plantilla que se usa para el recordatorio (2.º mail, a los 30 días).
+  // Sin elegir → el recordatorio sale con la misma plantilla del rubro.
+  const reminderQuery = useQuery({
+    queryKey: ['reminderTemplate'],
+    queryFn: () => getJson('/settings/reminder-template'),
+    placeholderData: { template_id: null },
+    staleTime: 5 * 60_000,
+  });
+  const reminderId = reminderQuery.data?.template_id ?? null;
+
+  async function setReminder(templateId) {
+    setError('');
+    try {
+      const res = await apiFetch(`${API_BASE}/settings/reminder-template`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template_id: templateId }),
+      });
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({}));
+        setError(b.detail || 'No se pudo guardar la plantilla de recordatorio.');
+        return;
+      }
+      await queryClient.invalidateQueries({ queryKey: ['reminderTemplate'] });
+    } catch {
+      setError('Error de conexión al guardar la plantilla de recordatorio.');
+    }
+  }
 
   function openNew() {
     setForm({ name: '', subject: '', body: '' });
@@ -157,6 +187,10 @@ export function TemplatesView({ templates, onRefresh }) {
           </div>
         )}
 
+        {error && !editing && (
+          <p style={{ margin: '0 0 12px', color: 'var(--red-text)', fontSize: '0.87rem' }}>{error}</p>
+        )}
+
         {/* Lista */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} role="list" aria-label="Lista de plantillas">
           {templates.length === 0 && (
@@ -181,8 +215,26 @@ export function TemplatesView({ templates, onRefresh }) {
                       Por defecto
                     </span>
                   )}
+                  {reminderId === t.id && (
+                    <span
+                      style={{ fontSize: '0.78rem', background: 'var(--purple-bg)', color: 'var(--purple-text)', padding: '2px 10px', borderRadius: 999, fontWeight: 700 }}
+                      aria-label="Plantilla de recordatorio"
+                    >
+                      Recordatorio
+                    </span>
+                  )}
                 </div>
-                <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                <div style={{ display: 'flex', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => setReminder(reminderId === t.id ? null : t.id)}
+                    className="ghost-button"
+                    style={{ fontSize: '0.82rem', padding: '5px 12px' }}
+                    title="El recordatorio es el 2.º mail, que sale si el contacto no respondió el primero"
+                    aria-label={reminderId === t.id ? `Dejar de usar ${t.name} como recordatorio` : `Usar ${t.name} como recordatorio`}
+                  >
+                    {reminderId === t.id ? 'Quitar de recordatorio' : 'Usar como recordatorio'}
+                  </button>
                   {!t.is_default && (
                     <button
                       type="button"

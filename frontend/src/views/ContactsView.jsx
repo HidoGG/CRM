@@ -579,6 +579,7 @@ export function ContactsView({ contacts, allContacts, activeFilter, onFilterChan
                                 disabled={resumingId === contact.id}
                                 style={{ color: 'var(--green-text)', fontSize: '0.78rem', fontWeight: 600, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
                                 aria-label={`Reanudar contacto ${contact.name || contact.email}`}
+                                title="Vuelve a la cola desde cero: le llega un mail y, si no responde, un recordatorio a los 30 días."
                               >
                                 {resumingId === contact.id ? 'Reanudando…' : 'Reanudar'}
                               </button>

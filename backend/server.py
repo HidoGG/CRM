@@ -134,6 +134,13 @@ async def lifespan(app: FastAPI):
         id="career_resends",
         replace_existing=True,
     )
+    # DISABLE_SCHEDULER=1 (solo para pruebas en la compu, nunca en Render): no
+    # arranca ninguna tarea automática, así un backend local no manda mails
+    # reales ni reprograma la cola en paralelo con producción.
+    if os.getenv("DISABLE_SCHEDULER", "").strip() == "1":
+        print("[startup] DISABLE_SCHEDULER=1 — tareas automáticas apagadas (modo prueba)")
+        yield
+        return
     _scheduler.start()
     # Snapshot y re-encolar al arrancar (cubre cold starts de Render)
     try:
@@ -585,6 +592,19 @@ def create_schedule(payload: schemas.ScheduleCreate):
 def update_schedule(schedule_id: int, payload: schemas.ScheduleUpdate):
     try:
         return crm_service.update_schedule(schedule_id, payload.model_dump(exclude_unset=True))
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status.value, detail=exc.message)
+
+
+@app.get("/settings/reminder-template")
+def get_reminder_template():
+    return crm_service.get_reminder_template_setting()
+
+
+@app.put("/settings/reminder-template")
+def update_reminder_template(payload: schemas.ReminderTemplateUpdate):
+    try:
+        return crm_service.set_reminder_template(payload.template_id)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status.value, detail=exc.message)
 
