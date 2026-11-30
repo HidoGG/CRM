@@ -1197,26 +1197,26 @@ def send_daily_reminder() -> dict:
 
 
 def get_template_stats() -> dict:
-    """Métricas de conversión por plantilla: enviados, respuestas y tasa."""
+    """Conversión por plantilla, contando PERSONAS (no mails) y solo respuestas
+    reales. Los totales salen de crm_service.calcular_metricas, la misma
+    función que usa la pantalla Hoy: los números coinciden en todos lados."""
+    from modules.crm_service import calcular_metricas
+
     with get_session() as session:
         rows = session.execute(text("""
             SELECT mt.id, mt.name,
-                   COUNT(*) FILTER (WHERE ej.status = 'sent') AS sent_count,
-                   COUNT(*) FILTER (WHERE ej.replied_at IS NOT NULL) AS replied_count
+                   COUNT(DISTINCT ej.contact_id)
+                       FILTER (WHERE ej.status IN ('sent', 'bounced')) AS sent_count,
+                   COUNT(DISTINCT ej.contact_id)
+                       FILTER (WHERE ej.replied_at IS NOT NULL
+                               AND c.reply_kind = 'real')            AS replied_count
             FROM email_jobs ej
             JOIN message_templates mt ON ej.template_id = mt.id
+            LEFT JOIN contacts c ON c.id = ej.contact_id
             GROUP BY mt.id, mt.name
             ORDER BY sent_count DESC
         """)).fetchall()
-        totals = session.execute(text("""
-            SELECT
-                COUNT(*) FILTER (WHERE status = 'sent') AS sent_total,
-                COUNT(*) FILTER (WHERE replied_at IS NOT NULL) AS replied_total
-            FROM email_jobs
-        """)).fetchone()
-        bounced_total = session.execute(text(
-            "SELECT COUNT(*) FROM contacts WHERE bounced_at IS NOT NULL"
-        )).scalar()
+        m = calcular_metricas(session)
 
     templates = []
     for row in rows:
@@ -1231,14 +1231,14 @@ def get_template_stats() -> dict:
             "response_rate": round(replied / sent * 100, 1) if sent else 0.0,
         })
 
-    sent_total = int(totals[0] or 0)
-    replied_total = int(totals[1] or 0)
+    contactados = m["contactados"]
     return {
         "templates": templates,
         "totals": {
-            "sent": sent_total,
-            "replied": replied_total,
-            "response_rate": round(replied_total / sent_total * 100, 1) if sent_total else 0.0,
-            "bounced_contacts": int(bounced_total or 0),
+            "sent": contactados,
+            "replied": m["respuestas"],
+            "response_rate": round(m["respuestas"] / contactados * 100, 1) if contactados else 0.0,
+            "bounced_contacts": m["contactos_rebotados"],
+            "autoreplies": m["autorespuestas"],
         },
     }

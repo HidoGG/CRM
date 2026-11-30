@@ -158,16 +158,25 @@ export function TemplatesView({ templates, onRefresh }) {
               />
             </div>
             <div className="detail-field">
-              <span>Asunto — usá {'{company}'} y {'{name}'} como variables</span>
+              <span>Asunto — podés usar {'{empresa_o_su_empresa}'}</span>
               <input
-                placeholder="Ej: Postulacion y CV - {company}"
+                placeholder="Ej: Postulación y CV — {empresa_o_su_empresa}"
                 value={form.subject}
                 onChange={e => setForm(f => ({ ...f, subject: e.target.value }))}
                 aria-label="Asunto del email"
               />
             </div>
             <div className="detail-field">
-              <span>Cuerpo — usá {'{name}'} y {'{company}'}</span>
+              <span>Cuerpo del email</span>
+              <div
+                style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', background: 'var(--surface-subtle)', borderRadius: 8, padding: '8px 12px', lineHeight: 1.6 }}
+              >
+                <strong style={{ color: 'var(--text-primary)' }}>Variables:</strong>{' '}
+                <code>{'{saludo}'}</code> → «Buenos días, Juan,» (o «Buenos días,» si no hay nombre; «Buenas tardes» después de las 13 h) ·{' '}
+                <code>{'{nombre}'}</code> → solo el primer nombre ·{' '}
+                <code>{'{empresa_o_su_empresa}'}</code> → el nombre de la empresa, o «su empresa» si no se conoce.
+                <br />Recomendado: empezar el cuerpo con <code>{'{saludo}'}</code>.
+              </div>
               <textarea
                 rows={6}
                 placeholder="Escribí el cuerpo del email..."

@@ -64,3 +64,45 @@ def test_schedule_create_bounds():
         ScheduleCreate(name="X", start_hour_art=25)
     with pytest.raises(ValidationError):
         ScheduleCreate(name="X", interval_minutes=0)
+
+
+# ── Saludo personalizado ({saludo}, {nombre}, {empresa_o_su_empresa}) ──────────
+from datetime import datetime as _dt
+
+from modules.crm_service import ART_TZ, first_name
+
+_MANANA = _dt(2026, 12, 1, 9, 0, tzinfo=ART_TZ)
+_TARDE = _dt(2026, 12, 1, 15, 0, tzinfo=ART_TZ)
+
+
+def test_first_name_limpia_tratamientos_y_mayusculas():
+    assert first_name("ING. JUAN PÉREZ") == "Juan"
+    assert first_name("María Florencia Durruty") == "María"
+    assert first_name("lic. ana") == "Ana"
+    assert first_name("McDonald") == "McDonald"
+
+
+def test_first_name_descarta_nombres_armados_desde_el_email():
+    assert first_name("rrhh2020") == ""
+    assert first_name("juan.perez@x.com") == ""
+    assert first_name("") == ""
+    assert first_name(None) == ""
+    assert first_name("Ing.") == ""
+
+
+def test_saludo_con_y_sin_nombre():
+    tpl = {"subject": "Postulación — {empresa_o_su_empresa}",
+           "body": "{saludo}\n\nMe interesa sumarme a {empresa_o_su_empresa}."}
+    con = render_template(tpl, {"name": "ING. JUAN PÉREZ", "company": "YPF"}, when_art=_MANANA)
+    assert con["body"].startswith("Buenos días, Juan,")
+    assert "sumarme a YPF." in con["body"]
+    assert con["subject"] == "Postulación — YPF"
+    sin = render_template(tpl, {"name": "", "company": None}, when_art=_TARDE)
+    assert sin["body"].startswith("Buenas tardes,\n")
+    assert "sumarme a su empresa." in sin["body"]
+
+
+def test_estimado_sin_nombre_borra_la_linea():
+    tpl = {"subject": "CV", "body": "Estimado/a {name},\n\nLes escribo por..."}
+    out = render_template(tpl, {"name": "", "company": "YPF"})
+    assert out["body"] == "Les escribo por..."

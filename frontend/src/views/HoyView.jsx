@@ -2,8 +2,9 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { API_BASE, apiFetch, updateJobOffer } from '../lib/api';
-import { useJobOffers } from '../lib/queries';
+import { useJobOffers, useMetrics } from '../lib/queries';
 import { APPLICATION_STATUS_LABEL, daysSinceContact } from '../lib/jobOffers';
+import { formatEstimatedSend } from '../lib/utils';
 
 // ── Iconos inline (sin dependencias externas) ──────────────────────────────────
 const IconSend    = () => <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>;
@@ -47,25 +48,6 @@ function fmtDateTime(iso) {
     }) + ' hs';
 }
 
-function buildStats(contacts, emailJobs) {
-  // Enviados = mails que salieron de verdad (incluye los que después rebotaron).
-  // Los fallidos nunca salieron: no se suman a "Enviados".
-  const sent    = emailJobs.filter(j => ['sent', 'completed', 'bounced'].includes(j.status)).length;
-  const failed  = emailJobs.filter(j => j.status === 'failed' || j.status === 'error').length;
-  const pending = emailJobs.filter(j => j.status === 'pending').length;
-  const total   = sent;
-
-  const bounced   = contacts.filter(c => c.bounced_at).length;
-  const replied   = contacts.filter(c => c.replied_at).length;
-  const delivered = Math.max(0, total - bounced);
-
-  const deliveryRate = total > 0 ? Math.round((delivered / total) * 100) : null;
-  const bounceRate   = total > 0 ? Math.round((bounced   / total) * 100) : null;
-  const replyRate    = delivered > 0 ? Math.round((replied / delivered) * 100) : null;
-
-  return { sent, failed, pending, total, bounced, replied, delivered, deliveryRate, bounceRate, replyRate };
-}
-
 // ── Componente principal ───────────────────────────────────────────────────────
 export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
   const [processing, setProcessing] = useState(new Set());
@@ -75,7 +57,10 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
 
   const activeJobs = useMemo(() => {
     if (viewMode === 'total') return emailJobs;
-    return emailJobs.filter(j => (j.scheduled_at || '').startsWith(todayStr));
+    // Jobs que salen hoy (por hora estimada, en hora argentina) + los que ya salieron hoy.
+    const artDay = (iso) => (iso ? new Date(iso).toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' }) : '');
+    const todayArt = artDay(new Date().toISOString());
+    return emailJobs.filter(j => artDay(j.estimated_at || j.sent_at || j.scheduled_at) === todayArt);
   }, [emailJobs, viewMode, todayStr]);
 
   const activeContacts = useMemo(() => {
@@ -87,7 +72,24 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
     }));
   }, [contacts, viewMode, todayStr]);
 
-  const stats = useMemo(() => buildStats(activeContacts, activeJobs), [activeContacts, activeJobs]);
+  // Números del backend (calcular_metricas): los mismos que Estadísticas y el menú.
+  const metricsData = useMetrics().data;
+  const stats = useMemo(() => {
+    const m = metricsData?.[viewMode] || {};
+    return {
+      total: m.enviados ?? 0,
+      delivered: m.entregados ?? 0,
+      bounced: m.rebotados ?? 0,
+      bouncedContacts: m.contactos_rebotados ?? 0,
+      failed: m.fallidos ?? 0,
+      pending: m.en_cola ?? 0,
+      replied: m.respuestas ?? 0,
+      autoreplies: m.autorespuestas ?? 0,
+      deliveryRate: m.tasa_entrega ?? null,
+      bounceRate: m.tasa_rebote ?? null,
+      replyRate: m.tasa_respuesta ?? null,
+    };
+  }, [metricsData, viewMode]);
 
   const recentBounced = useMemo(() =>
     activeContacts
@@ -100,7 +102,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
   // Solo respuestas SIN revisar: el botón "Visto" las saca de la lista
   const recentReplied = useMemo(() =>
     activeContacts
-      .filter(c => c.replied_at && !c.reply_seen_at)
+      .filter(c => c.replied_at && !c.reply_seen_at && c.reply_kind !== 'auto')
       .sort((a, b) => new Date(b.replied_at) - new Date(a.replied_at))
       .slice(0, 50),
     [activeContacts]
@@ -109,7 +111,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
   const upcomingJobs = useMemo(() =>
     activeJobs
       .filter(j => j.status === 'pending')
-      .sort((a, b) => new Date(a.scheduled_at) - new Date(b.scheduled_at))
+      .sort((a, b) => new Date(a.estimated_at || a.scheduled_at) - new Date(b.estimated_at || b.scheduled_at))
       .slice(0, 50),
     [activeJobs]
   );
@@ -231,7 +233,10 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
           icon={<IconSend />}
           label="Enviados"
           value={stats.total}
-          sub={stats.pending > 0 ? `+ ${stats.pending} en cola` : viewMode === 'hoy' ? 'enviados hoy' : 'Total histórico'}
+          sub={stats.failed > 0
+            ? `${stats.failed} no ${stats.failed === 1 ? 'salió' : 'salieron'} (error)`
+            : viewMode === 'hoy' ? 'enviados hoy' : 'Total histórico'}
+          subColor={stats.failed > 0 ? 'red' : undefined}
           iconBg="var(--blue-subtle)"
           iconColor="var(--blue)"
         />
@@ -258,7 +263,9 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
           icon={<IconReply />}
           label="Respuestas"
           value={stats.replied}
-          sub={stats.replyRate !== null ? `${stats.replyRate}% de conversión` : '—'}
+          sub={stats.replyRate !== null
+            ? `${stats.replyRate}% de los contactados${stats.autoreplies ? ` · ${stats.autoreplies} automáticas aparte` : ''}`
+            : stats.autoreplies ? `${stats.autoreplies} automáticas aparte` : '—'}
           subColor={stats.replyRate > 5 ? 'green' : 'neutral'}
           iconBg="var(--accent-subtle)"
           iconColor="var(--accent)"
@@ -283,7 +290,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         {/* Columna 1 — Rebotes */}
         <DetailPanel
           title="Rebotes detectados"
-          count={stats.bounced}
+          count={stats.bouncedContacts}
           emptyMsg="Sin rebotes detectados. Presioná Sincronizar Gmail en Configuración para verificar."
           countColor="var(--red-text)"
           countBg="var(--red-bg)"
@@ -330,7 +337,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
               name={j.contact_name || 'Sin nombre'}
               company={j.contact_company || '—'}
               detail={j.contact_email}
-              date={fmtDateTime(j.scheduled_at)}
+              date={j.estimated_at ? formatEstimatedSend(j.estimated_at) : fmtDateTime(j.scheduled_at)}
               badge={j.template_name || null}
               badgeBg="var(--surface-subtle)"
               badgeColor="var(--text-muted)"

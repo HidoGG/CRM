@@ -322,6 +322,11 @@ def infer_company(domain: str) -> str | None:
     clean_domain = domain.lower().strip()
     if not clean_domain:
         return None
+    # Gmail, Hotmail, Outlook… (y sus errores de OCR como gmai.com u omail.com)
+    # no son empresas: mejor dejar la empresa vacía que poner "Gmail".
+    from modules.email_validation import looks_like_public_domain
+    if looks_like_public_domain(clean_domain):
+        return None
     if clean_domain in DOMAIN_OVERRIDES:
         return DOMAIN_OVERRIDES[clean_domain]
     parts = [part for part in clean_domain.split(".") if part]

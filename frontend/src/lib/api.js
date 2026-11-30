@@ -52,6 +52,7 @@ export const fetchers = {
   health: () => getJson('/health'),
   contacts: fetchAllContacts,
   summary: () => getJson('/summary'),
+  metrics: () => getJson('/metrics'),
   imports: () => getJson('/imports'),
   capabilities: () => getJson('/capabilities'),
   reporting: () => getJson('/reporting/overview'),

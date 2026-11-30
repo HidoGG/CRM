@@ -186,7 +186,9 @@ function TemplateStatsPanel({ stats, onSync }) {
             Estadísticas por plantilla
           </h3>
           <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: '0.87rem' }}>
-            Tasa de respuesta calculada desde threads de Gmail. Total: {totals.sent} enviados · {totals.replied} respuestas · <strong>{totals.response_rate}%</strong>
+            Se cuentan personas, no mails, y solo respuestas reales (las automáticas van aparte).
+            Total: {totals.sent} personas contactadas · {totals.replied} respondieron · <strong>{totals.response_rate}%</strong>
+            {totals.autoreplies ? ` · ${totals.autoreplies} respuestas automáticas` : ''}
           </p>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
@@ -212,7 +214,7 @@ function TemplateStatsPanel({ stats, onSync }) {
           <table className="w-full border-collapse" style={{ minWidth: 420 }}>
             <thead>
               <tr>
-                {['Plantilla', 'Enviados', 'Respuestas', 'Tasa'].map(col => (
+                {['Plantilla', 'Personas contactadas', 'Respondieron', 'Tasa'].map(col => (
                   <th
                     key={col}
                     scope="col"

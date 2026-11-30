@@ -1,7 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { searchJobOffers, updateJobOffer } from '../lib/api';
+import { API_BASE, apiFetch, searchJobOffers, updateJobOffer } from '../lib/api';
+
+// Descarga autenticada del CV sugerido (un <a href> no manda la API key → 401).
+async function downloadCv(cvId, fileName) {
+  const res = await apiFetch(`${API_BASE}/cv-files/${cvId}/download`);
+  if (!res.ok) throw new Error(`Error ${res.status}`);
+  const blobUrl = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = fileName || 'CV.pdf';
+  a.click();
+  URL.revokeObjectURL(blobUrl);
+}
 import { useJobOffers } from '../lib/queries';
 import {
   APPLICATION_STATUS,
@@ -512,7 +524,25 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
         {(offer.reason || offer.cv_recommended) && (
           <div style={{ display: 'grid', gap: 2, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
             {offer.reason && <span>📌 {offer.reason}</span>}
-            {offer.cv_recommended && <span>📋 CV sugerido: <strong>{offer.cv_recommended}</strong></span>}
+            {offer.cv_recommended && (
+              <span>
+                📋 CV sugerido:{' '}
+                {offer.cv_file_id ? (
+                  <button
+                    type="button"
+                    onClick={() => downloadCv(offer.cv_file_id, offer.cv_recommended).catch(() => {
+                      window.alert('No se pudo descargar el CV. Fijate que siga subido en Configuración → Conexión y CVs.');
+                    })}
+                    title="Descargar este CV"
+                    style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--accent)', fontWeight: 700, textDecoration: 'underline', fontSize: 'inherit' }}
+                  >
+                    {offer.cv_recommended} ⬇
+                  </button>
+                ) : (
+                  <strong>{offer.cv_recommended}</strong>
+                )}
+              </span>
+            )}
           </div>
         )}
 
