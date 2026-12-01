@@ -123,6 +123,17 @@ def test_rebotes_de_gmail_no_frenan_otras_casillas_de_gmail():
     assert evaluate_send(c, JOB, {**NO_STATS, "domain_bounces": 5}, R, NOW).ok
 
 
+def test_empresa_que_ya_respondio_frena_a_las_otras_casillas():
+    # Caso TETRA: contestaron desde otra casilla de la empresa.
+    v = evaluate_send(OK_CONTACT, JOB, {**NO_STATS, "company_replies": 1}, R, NOW)
+    assert not v.ok and v.reason == "empresa_respondio" and v.retry_after is None
+
+
+def test_respuestas_en_gmail_no_frenan_a_otros_de_gmail():
+    c = {**OK_CONTACT, "email": "ana@gmail.com"}
+    assert evaluate_send(c, JOB, {**NO_STATS, "company_replies": 3}, R, NOW).ok
+
+
 def test_limite_diario_automatico_8_a_17_cada_20_min_es_27():
     r = rules_from_schedule({"start_hour_art": 8, "end_hour_art": 17, "interval_minutes": 20})
     assert r.daily_limit == 27

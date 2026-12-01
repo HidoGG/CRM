@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { EmailJobsView } from './EmailJobsView';
 import { TemplatesView } from './TemplatesView';
 import { SchedulesView } from './SchedulesView';
+import { CompanyDomainsPanel } from '../components/CompanyDomainsPanel';
 import { useCvFiles, useGmailStatus, useSchedules, useTemplateStats, useTemplates } from '../lib/queries';
 import { API_BASE, apiFetch } from '../lib/api';
 import { describeWeekdays } from '../lib/weekdays';
@@ -123,7 +124,10 @@ export function EnviosView({ onRefresh }) {
         <TemplatesView templates={templates} onRefresh={onRefresh} />
       )}
       {activeTab === 'cronogramas' && (
-        <SchedulesView schedules={schedules} onRefresh={onRefresh} />
+        <>
+          <SchedulesView schedules={schedules} onRefresh={onRefresh} />
+          <CompanyDomainsPanel />
+        </>
       )}
       {activeTab === 'estadisticas' && (
         <TemplateStatsPanel
