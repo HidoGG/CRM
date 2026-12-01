@@ -379,8 +379,11 @@ _ALLOWED_PROVINCES = {"neuquén", "neuquen", "río negro", "rio negro"}
 # ── Búsqueda principal ───────────────────────────────────────────────────────
 
 def _known_offers_hint(db: Session) -> str:
+    # Solo ofertas de internet: las que salieron de un mail NUNCA van a la IA.
+    # ('both' = la encontró internet; sus datos visibles son los de internet.)
     rows = db.execute(text("""
-        SELECT company, title FROM job_offers ORDER BY updated_at DESC LIMIT 40
+        SELECT company, title FROM job_offers WHERE origin <> 'gmail'
+        ORDER BY updated_at DESC LIMIT 40
     """)).fetchall()
     if not rows:
         return ""
@@ -469,113 +472,191 @@ class NoGroundingError(RuntimeError):
     pass
 
 
+def _gmail_error_text(exc: Exception) -> str:
+    from modules import gmail_service
+
+    if isinstance(exc, gmail_service.GmailAuthError):
+        return "Gmail no está conectado: reconectalo en Configuración → Conexión y CVs."
+    if isinstance(exc, gmail_service.GmailTemporaryError):
+        return "Gmail no respondió esta vez. Probá de nuevo en un rato."
+    return "No se pudieron leer las alertas de Gmail esta vez."
+
+
 async def run_search() -> dict:
-    """Busca ofertas nuevas y las guarda como status='result'. Devuelve un resumen."""
+    """"Buscar": internet (Gemini + Google) y alertas de Gmail (sin IA), en paralelo.
+
+    Si una de las dos falla, la otra igual guarda lo suyo. Solo es error si
+    fallan las dos (o si internet falla y Gmail no tiene etiquetas elegidas).
+    """
+    from modules import gmail_alerts
+
     if not _search_lock.acquire(blocking=False):
         raise SearchBusyError("Ya hay una búsqueda en curso. Esperá a que termine.")
     try:
-        with Session(engine) as db:
-            hint = _known_offers_hint(db)
-            cvs = _cv_catalog(db)
-
-        # Paso 1: búsquedas en paralelo (cada una con su reintento)
-        results = await asyncio.gather(*(_search_topic(t, hint) for t in _SEARCH_TOPICS))
-        grounding = [u for _, uris in results for u in uris]
-        texts = [t for t, uris in results if uris and t.strip()]
-        if not grounding or not texts:
-            # Sin búsqueda real no se guarda nada: las ofertas podrían ser inventadas.
-            raise NoGroundingError(
-                "La IA no llegó a buscar en Google esta vez (para no mostrarte ofertas "
-                "inventadas, no se guardó nada). Probá de nuevo en un rato."
-            )
-
-        # Links de Google (redirecciones) → links reales, y se reemplazan en el texto
-        redirects = await asyncio.to_thread(_resolve_many, grounding)
-        results_text = "\n\n---\n\n".join(texts)
-        for short, real in redirects.items():
-            results_text = results_text.replace(short, real)
-        sources = list(dict.fromkeys(redirects.values()))
-        verified_keys = {k for k in (_url_key_loose(u) for u in sources) if k}
-
-        # Paso 2: evaluación A–F con el perfil
-        items = await _evaluate(results_text, cvs)
-
-        found = len(items)
-        low_score = other_zone = known = broken_links = 0
         run_at = now_utc()
-        inserted_ids: list[int] = []
-
-        candidates: list[dict] = []
-        for item in items:
-            offer = _clean_offer(item, verified_keys, redirects, cvs)
-            if not offer:
-                continue
-            if offer["score"] in {"D", "F"}:
-                low_score += 1
-                continue
-            if offer["provincia"] and offer["provincia"] not in _ALLOWED_PROVINCES:
-                other_zone += 1
-                continue
-            candidates.append(offer)
-
-        # Links que Google no confirmó: se abren para ver si existen. Rotos → se quitan
-        # (la UI ofrece "Buscar en Google" en su lugar). Un 200 NO confirma: Bumeran,
-        # Computrabajo y ZonaJobs responden 200 aunque el aviso no exista (probado).
-        to_check = [o["url"] for o in candidates if o["url"] and not o["url_verified"]]
-        live = await asyncio.to_thread(_check_many, to_check)
-        for offer in candidates:
-            if live.get(offer["url"] or "") == "broken":
-                broken_links += 1
-                offer["url"] = offer["url_key"] = None
-
-        with Session(engine) as db:
-            for offer in candidates:
-                dkey = dedupe_key(offer["company"], offer["title"])
-                exists = db.execute(
-                    text("""
-                        SELECT 1 FROM job_offers
-                        WHERE dedupe_key = :dkey OR (CAST(:ukey AS TEXT) IS NOT NULL AND url_key = :ukey)
-                        LIMIT 1
-                    """),
-                    {"dkey": dkey, "ukey": offer["url_key"]},
-                ).fetchone()
-                if exists:
-                    known += 1
-                    continue
-                new_id = db.execute(
-                    text("""
-                        INSERT INTO job_offers (title, company, location, source, url, url_key, dedupe_key,
-                                                posted_text, score, meets, gaps, reason, cv_recommended,
-                                                cv_file_id,
-                                                aviso_summary, url_verified, status, search_run_at,
-                                                created_at, updated_at)
-                        VALUES (:title, :company, :location, :source, :url, :url_key, :dkey,
-                                :posted_text, :score, :meets, :gaps, :reason, :cv_recommended,
-                                :cv_file_id,
-                                :aviso_summary, :url_verified, 'result', :run_at, :run_at, :run_at)
-                        ON CONFLICT DO NOTHING
-                        RETURNING id
-                    """),
-                    {**{k: v for k, v in offer.items() if k != "provincia"}, "dkey": dkey, "run_at": run_at},
-                ).fetchone()
-                if new_id:
-                    inserted_ids.append(int(new_id[0]))
-                else:
-                    known += 1
-            db.commit()
-
+        internet, gmail = await asyncio.gather(
+            _run_internet(run_at),
+            asyncio.to_thread(gmail_alerts.read_alerts, run_at),
+            return_exceptions=True,
+        )
+        internet_error = gmail_error = None
+        if isinstance(internet, BaseException):
+            if not isinstance(internet, NoGroundingError):
+                print(f"[job_search] Error en la búsqueda en internet: {internet!r}")
+            internet_error = str(internet) if isinstance(internet, NoGroundingError) else (
+                f"No se pudo completar la búsqueda en internet: {internet}")
+            internet = None
+        if isinstance(gmail, BaseException):
+            print(f"[gmail_alerts] Error leyendo alertas: {gmail!r}")
+            gmail_error = _gmail_error_text(gmail)
+            gmail = None
+        gmail_ran = gmail is not None and not gmail.get("skipped")
+        if internet is None and not gmail_ran:
+            raise RuntimeError(internet_error or "No se pudo completar la búsqueda.")
         return {
-            "found": found,
-            "new": len(inserted_ids),
-            "already_known": known,
-            "low_score": low_score,
-            "other_zone": other_zone,
-            "broken_links": broken_links,
-            "sources": len(sources),
+            **(internet or {}),
             "run_at": run_at.isoformat(),
+            "internet": internet,
+            "internet_error": internet_error,
+            "gmail": gmail,
+            "gmail_error": gmail_error,
         }
     finally:
         _search_lock.release()
+
+
+async def _run_internet(run_at) -> dict:
+    """Busca ofertas nuevas en internet y las guarda como status='result'."""
+    with Session(engine) as db:
+        hint = _known_offers_hint(db)
+        cvs = _cv_catalog(db)
+
+    # Paso 1: búsquedas en paralelo (cada una con su reintento)
+    results = await asyncio.gather(*(_search_topic(t, hint) for t in _SEARCH_TOPICS))
+    grounding = [u for _, uris in results for u in uris]
+    texts = [t for t, uris in results if uris and t.strip()]
+    if not grounding or not texts:
+        # Sin búsqueda real no se guarda nada: las ofertas podrían ser inventadas.
+        raise NoGroundingError(
+            "La IA no llegó a buscar en Google esta vez (para no mostrarte ofertas "
+            "inventadas, no se guardó nada). Probá de nuevo en un rato."
+        )
+
+    # Links de Google (redirecciones) → links reales, y se reemplazan en el texto
+    redirects = await asyncio.to_thread(_resolve_many, grounding)
+    results_text = "\n\n---\n\n".join(texts)
+    for short, real in redirects.items():
+        results_text = results_text.replace(short, real)
+    sources = list(dict.fromkeys(redirects.values()))
+    verified_keys = {k for k in (_url_key_loose(u) for u in sources) if k}
+
+    # Paso 2: evaluación A–F con el perfil
+    items = await _evaluate(results_text, cvs)
+
+    found = len(items)
+    low_score = other_zone = known = broken_links = merged = 0
+    inserted_ids: list[int] = []
+
+    candidates: list[dict] = []
+    for item in items:
+        offer = _clean_offer(item, verified_keys, redirects, cvs)
+        if not offer:
+            continue
+        if offer["score"] in {"D", "F"}:
+            low_score += 1
+            continue
+        if offer["provincia"] and offer["provincia"] not in _ALLOWED_PROVINCES:
+            other_zone += 1
+            continue
+        candidates.append(offer)
+
+    # Links que Google no confirmó: se abren para ver si existen. Rotos → se quitan
+    # (la UI ofrece "Buscar en Google" en su lugar). Un 200 NO confirma: Bumeran,
+    # Computrabajo y ZonaJobs responden 200 aunque el aviso no exista (probado).
+    to_check = [o["url"] for o in candidates if o["url"] and not o["url_verified"]]
+    live = await asyncio.to_thread(_check_many, to_check)
+    for offer in candidates:
+        if live.get(offer["url"] or "") == "broken":
+            broken_links += 1
+            offer["url"] = offer["url_key"] = None
+
+    with Session(engine) as db:
+        for offer in candidates:
+            dkey = dedupe_key(offer["company"], offer["title"])
+            exists = db.execute(
+                text("""
+                    SELECT id, origin FROM job_offers
+                    WHERE dedupe_key = :dkey OR (CAST(:ukey AS TEXT) IS NOT NULL AND url_key = :ukey)
+                    ORDER BY id LIMIT 1
+                """),
+                {"dkey": dkey, "ukey": offer["url_key"]},
+            ).fetchone()
+            if exists and exists[1] == "gmail":
+                # Ya estaba por una alerta de Gmail: queda UNA tarjeta con los dos
+                # sellos, y los datos visibles pasan a ser los de internet (así lo
+                # que después se le muestre a la IA no viene de un mail).
+                _merge_internet_into_gmail(db, int(exists[0]), offer, run_at)
+                merged += 1
+                continue
+            if exists:
+                known += 1
+                continue
+            new_id = db.execute(
+                text("""
+                    INSERT INTO job_offers (title, company, location, source, url, url_key, dedupe_key,
+                                            posted_text, score, meets, gaps, reason, cv_recommended,
+                                            cv_file_id,
+                                            aviso_summary, url_verified, status, search_run_at,
+                                            created_at, updated_at)
+                    VALUES (:title, :company, :location, :source, :url, :url_key, :dkey,
+                            :posted_text, :score, :meets, :gaps, :reason, :cv_recommended,
+                            :cv_file_id,
+                            :aviso_summary, :url_verified, 'result', :run_at, :run_at, :run_at)
+                    ON CONFLICT DO NOTHING
+                    RETURNING id
+                """),
+                {**{k: v for k, v in offer.items() if k != "provincia"}, "dkey": dkey, "run_at": run_at},
+            ).fetchone()
+            if new_id:
+                inserted_ids.append(int(new_id[0]))
+            else:
+                known += 1
+        db.commit()
+
+    return {
+        "found": found,
+        "new": len(inserted_ids),
+        "already_known": known,
+        "merged": merged,
+        "low_score": low_score,
+        "other_zone": other_zone,
+        "broken_links": broken_links,
+        "sources": len(sources),
+    }
+
+
+def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at) -> None:
+    """Pisa TODOS los datos visibles con los de internet (también el link: si
+    internet no trajo link, queda sin link y no el del mail). El link al mail
+    (gmail_url) se conserva para el botón "Ver mail"."""
+    db.execute(
+        text("""
+            UPDATE job_offers SET
+                title = :title, company = :company, location = :location, source = :source,
+                url = CASE WHEN EXISTS (
+                          SELECT 1 FROM job_offers o WHERE o.url_key = :url_key AND o.id <> :id)
+                      THEN NULL ELSE :url END,
+                url_key = CASE WHEN EXISTS (
+                          SELECT 1 FROM job_offers o WHERE o.url_key = :url_key AND o.id <> :id)
+                      THEN NULL ELSE :url_key END,
+                posted_text = :posted_text, score = :score, meets = :meets, gaps = :gaps,
+                reason = :reason, cv_recommended = :cv_recommended, cv_file_id = :cv_file_id,
+                aviso_summary = :aviso_summary, url_verified = :url_verified,
+                ai_evaluated = TRUE, keyword_score = NULL, origin = 'both', updated_at = :run_at
+            WHERE id = :id
+        """),
+        {**{k: v for k, v in offer.items() if k != "provincia"}, "id": offer_id, "run_at": run_at},
+    )
 
 
 # ── Listado y actualización ──────────────────────────────────────────────────
@@ -586,7 +667,8 @@ _FOLLOW_UP_STATES = ("postulado", "en_proceso")
 
 def list_offers(status: str) -> list[dict]:
     order = (
-        "CASE score WHEN 'A' THEN 1 WHEN 'B' THEN 2 WHEN 'C' THEN 3 ELSE 4 END, created_at DESC"
+        "CASE score WHEN 'A' THEN 1 WHEN 'B' THEN 2 WHEN 'C' THEN 3 ELSE 4 END, "
+        "keyword_score DESC NULLS LAST, created_at DESC"
         if status == "result" else "updated_at DESC"
     )
     with Session(engine) as db:
@@ -604,7 +686,18 @@ def list_offers(status: str) -> list[dict]:
             """),
             {"status": status, "days": FOLLOW_UP_DAYS, "fu_states": list(_FOLLOW_UP_STATES)},
         ).fetchall()
-    return [row_to_dict(r) for r in rows]
+    return [_with_gmail_info(row_to_dict(r)) for r in rows]
+
+
+def _with_gmail_info(offer: dict) -> dict:
+    """Agrega datos para la UI de las ofertas de Gmail (calculados acá, sin IA)."""
+    from modules import gmail_alerts
+
+    offer["gmail_label_short"] = gmail_alerts.short_label(offer.get("gmail_label")) or None
+    offer["keyword_hits"] = (
+        gmail_alerts.keyword_hits(offer.get("title")) if not offer.get("ai_evaluated", True) else []
+    )
+    return offer
 
 
 def get_offer(offer_id: int) -> dict | None:

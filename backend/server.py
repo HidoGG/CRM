@@ -1378,7 +1378,8 @@ def list_job_offers(status: str = Query("result")):
 @app.post("/job-offers/search")
 @limiter.limit("6/hour")
 async def search_job_offers(request: Request):
-    """Busca ofertas nuevas en Google (solo Neuquén / Río Negro) y las guarda como resultados."""
+    """Busca ofertas nuevas en Google (solo Neuquén / Río Negro) y en las alertas
+    de Gmail elegidas (sin IA), y las guarda como resultados."""
     from modules import job_search
     try:
         return await job_search.run_search()
@@ -1387,6 +1388,32 @@ async def search_job_offers(request: Request):
     except Exception as exc:
         print(f"[job_search] Error en la búsqueda: {exc!r}")
         raise HTTPException(status_code=502, detail=f"No se pudo completar la búsqueda: {exc}")
+
+
+@app.get("/gmail-alerts")
+def get_gmail_alerts():
+    """Panel "Etiquetas de Gmail": etiquetas de alertas disponibles, elegidas y
+    fecha de la última alerta por portal (sin abrir mails)."""
+    from modules import gmail_alerts, gmail_service
+    try:
+        return gmail_alerts.get_status()
+    except gmail_service.GmailTemporaryError:
+        raise HTTPException(status_code=503, detail="Gmail no respondió. Probá de nuevo en un rato.")
+    except Exception as exc:
+        print(f"[gmail_alerts] Error leyendo el estado: {exc!r}")
+        raise HTTPException(status_code=502, detail="No se pudieron leer las etiquetas de Gmail.")
+
+
+@app.put("/gmail-alerts/labels")
+def save_gmail_alert_labels(payload: schemas.GmailAlertLabels):
+    """Guarda qué etiquetas leer. Solo acepta las que empiezan con "Búsqueda laboral/Alertas"."""
+    from modules import gmail_alerts, gmail_service
+    try:
+        return {"selected": gmail_alerts.save_selected_labels(payload.label_ids)}
+    except gmail_service.GmailAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except gmail_service.GmailTemporaryError:
+        raise HTTPException(status_code=503, detail="Gmail no respondió. Probá de nuevo en un rato.")
 
 
 @app.patch("/job-offers/{offer_id}")

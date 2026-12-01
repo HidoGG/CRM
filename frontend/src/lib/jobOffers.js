@@ -45,6 +45,19 @@ export function splitLines(text) {
     .filter(Boolean);
 }
 
+/**
+ * ¿Se puede mandar al Asistente IA? Solo si sus datos vienen de internet
+ * ('internet' o 'both'). Las de Gmail solamente (ai_evaluated = false), no.
+ */
+export function canUseAssistant(offer) {
+  return offer.ai_evaluated !== false && offer.origin !== 'gmail';
+}
+
+/** "Bumeran" a partir de "Búsqueda laboral/Alertas Bumeran". */
+export function gmailSealText(offer) {
+  return offer.gmail_label_short ? `Gmail · ${offer.gmail_label_short}` : 'Gmail';
+}
+
 /** Mensaje que se manda al Asistente IA para analizar la oferta. */
 export function buildAnalyzeMessage(offer) {
   const lines = [
@@ -74,6 +87,10 @@ export function buildAnalyzeMessage(offer) {
  * Devuelve el `state` para navigate('/asistente', { state }).
  */
 export async function prepareAssistantSession(offer) {
+  // Las ofertas que salieron de un mail NUNCA se mandan a la IA (privacidad de Gmail).
+  if (!canUseAssistant(offer)) {
+    throw new Error('Esta oferta salió de un mail de Gmail: no se manda al Asistente IA.');
+  }
   if (offer.career_session_id) {
     return { openSessionId: offer.career_session_id };
   }

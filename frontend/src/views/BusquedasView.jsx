@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { API_BASE, apiFetch, searchJobOffers, updateJobOffer } from '../lib/api';
+import { API_BASE, apiFetch, saveGmailAlertLabels, searchJobOffers, updateJobOffer } from '../lib/api';
 
 // Descarga autenticada del CV sugerido (un <a href> no manda la API key → 401).
 async function downloadCv(cvId, fileName) {
@@ -14,12 +14,14 @@ async function downloadCv(cvId, fileName) {
   a.click();
   URL.revokeObjectURL(blobUrl);
 }
-import { useJobOffers } from '../lib/queries';
+import { useGmailAlerts, useJobOffers } from '../lib/queries';
 import {
   APPLICATION_STATUS,
   APPLICATION_STATUS_LABEL,
   SCORE_STYLE,
+  canUseAssistant,
   daysSinceContact,
+  gmailSealText,
   googleSearchUrl,
   prepareAssistantSession,
   splitLines,
@@ -30,7 +32,9 @@ const TABS = [
   { id: 'saved',  label: 'Mis postulaciones' },
 ];
 
-const SCORE_FILTERS = ['Todas', 'A', 'B', 'C'];
+const SCORE_FILTERS = ['Todas', 'A', 'B', 'C', 'Gmail'];
+const isGmailOnly = (o) => o.ai_evaluated === false;
+const matchesScoreFilter = (o, f) => (f === 'Todas' ? true : f === 'Gmail' ? isGmailOnly(o) : o.score === f);
 
 const SAVED_FILTERS = [
   { id: 'todas',      label: 'Todas',      match: () => true },
@@ -203,10 +207,14 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
     return times.length ? times[times.length - 1] : null;
   }, [offers]);
 
-  const visible = scoreFilter === 'Todas' ? offers : offers.filter((o) => o.score === scoreFilter);
+  const [showGmailPanel, setShowGmailPanel] = useState(false);
+  const visible = offers.filter((o) => matchesScoreFilter(o, scoreFilter));
   const scoreCounts = useMemo(() => {
     const c = { Todas: offers.length };
-    for (const o of offers) c[o.score] = (c[o.score] || 0) + 1;
+    for (const o of offers) {
+      const key = isGmailOnly(o) ? 'Gmail' : o.score;
+      c[key] = (c[key] || 0) + 1;
+    }
     return c;
   }, [offers]);
 
@@ -248,7 +256,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
           {searching ? (
             <>
               <span style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '0.9rem' }} aria-live="polite">
-                Buscando ofertas en Google… {elapsed} s
+                Buscando ofertas en Google y en tus alertas de Gmail… {elapsed} s
               </span>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
                 Suele tardar entre 1 y 2 minutos. Podés quedarte en esta pantalla.
@@ -261,12 +269,26 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
               </span>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
                 {lastRunAt ? `Última búsqueda: ${fmtDateTime(lastRunAt)}` : 'Todavía no buscaste. Tocá "Buscar".'}
-                {' · '}Solo muestra notas A, B y C. Las que ya guardaste o descartaste no se repiten.
+                {' · '}De internet solo muestra notas A, B y C. Las que ya guardaste o descartaste no se repiten.
               </span>
             </>
           )}
         </div>
+        <button
+          type="button"
+          onClick={() => setShowGmailPanel((v) => !v)}
+          aria-expanded={showGmailPanel}
+          style={{
+            fontSize: '0.84rem', fontWeight: 600, padding: '8px 14px', borderRadius: 9, cursor: 'pointer',
+            background: showGmailPanel ? 'var(--accent-subtle)' : 'var(--surface-raised)',
+            color: showGmailPanel ? 'var(--accent)' : 'var(--text-primary)', border: '1px solid var(--border)',
+          }}
+        >
+          ✉️ Etiquetas de Gmail
+        </button>
       </section>
+
+      {showGmailPanel && <GmailLabelsPanel onClose={() => setShowGmailPanel(false)} />}
 
       {error && (
         <div role="alert" style={{ padding: '12px 16px', borderRadius: 10, background: 'var(--amber-bg)', color: 'var(--amber-text)', fontSize: '0.88rem', lineHeight: 1.5 }}>
@@ -282,7 +304,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
           {SCORE_FILTERS.map((f) => (
             <FilterChip
               key={f}
-              label={f === 'Todas' ? 'Todas' : `Nota ${f}`}
+              label={f === 'Todas' ? 'Todas' : f === 'Gmail' ? 'Gmail (sin IA)' : `Nota ${f}`}
               count={scoreCounts[f] || 0}
               active={scoreFilter === f}
               onClick={() => setScoreFilter(f)}
@@ -303,9 +325,11 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
         {visible.map((offer) => (
           <OfferCard key={offer.id} offer={offer} isNew={offer.search_run_at === lastRunAt && Boolean(summary)}>
             <ActionLinkButtons offer={offer} />
-            <SmallButton onClick={() => onAnalyze(offer)} disabled={busyId === offer.id}>
-              Analizar en Asistente
-            </SmallButton>
+            {canUseAssistant(offer) && (
+              <SmallButton onClick={() => onAnalyze(offer)} disabled={busyId === offer.id}>
+                Analizar en Asistente
+              </SmallButton>
+            )}
             <SmallButton variant="primary" onClick={() => onSave(offer)} disabled={busyId === offer.id}>
               Guardar
             </SmallButton>
@@ -319,28 +343,171 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
   );
 }
 
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
 function SearchSummary({ summary }) {
-  const parts = [];
-  if (summary.already_known) parts.push(`${summary.already_known} ya las conocías`);
-  if (summary.low_score) parts.push(`${summary.low_score} descartadas por nota baja (D/F)`);
-  if (summary.other_zone) parts.push(`${summary.other_zone} de otra zona`);
-  const good = summary.new > 0;
+  const internet = summary.internet;
+  const gmail = summary.gmail && !summary.gmail.skipped ? summary.gmail : null;
+  const totalNew = (internet?.new || 0) + (gmail?.new || 0);
+
+  const internetParts = [];
+  if (internet?.already_known) internetParts.push(`${internet.already_known} ya las conocías`);
+  if (internet?.merged) internetParts.push(`${internet.merged} ya estaban por Gmail`);
+  if (internet?.low_score) internetParts.push(`${internet.low_score} descartadas por nota baja (D/F)`);
+  if (internet?.other_zone) internetParts.push(`${internet.other_zone} de otra zona`);
+
+  const gmailParts = [];
+  if (gmail?.already_known) gmailParts.push(`${gmail.already_known} ya las conocías`);
+  if (gmail?.merged) gmailParts.push(`${gmail.merged} ya estaban por internet (quedó una sola tarjeta)`);
+  if (gmail?.other_zone) gmailParts.push(`${gmail.other_zone} de otra zona`);
+  if (gmail?.unreadable) gmailParts.push(`${plural(gmail.unreadable, 'mail no se pudo leer', 'mails no se pudieron leer')} (quedan con «Ver mail»)`);
+
+  const warnings = [summary.internet_error, summary.gmail_error].filter(Boolean);
+  if (summary.gmail?.skipped === 'no_labels') {
+    warnings.push('Gmail: todavía no elegiste etiquetas. Tocá «✉️ Etiquetas de Gmail».');
+  }
+  if (gmail?.truncated) {
+    warnings.push('Gmail: había más de 30 mails nuevos. Los que faltan se leen en la próxima búsqueda.');
+  }
+
   return (
-    <div
-      role="status"
-      style={{
-        padding: '12px 16px', borderRadius: 10, fontSize: '0.88rem', lineHeight: 1.5,
-        background: good ? 'var(--green-bg)' : 'var(--surface-subtle)',
-        color: good ? 'var(--green-text)' : 'var(--text-secondary)',
-        border: '1px solid var(--border-faint)',
-      }}
-    >
-      <strong>
-        {good ? `${summary.new} ${summary.new === 1 ? 'oferta nueva' : 'ofertas nuevas'}` : 'No aparecieron ofertas nuevas'}
-      </strong>
-      {` — se revisaron ${summary.found}.`}
-      {parts.length > 0 && ` (${parts.join(' · ')})`}
+    <div className="flex flex-col gap-2">
+      <div
+        role="status"
+        style={{
+          padding: '12px 16px', borderRadius: 10, fontSize: '0.88rem', lineHeight: 1.55,
+          background: totalNew > 0 ? 'var(--green-bg)' : 'var(--surface-subtle)',
+          color: totalNew > 0 ? 'var(--green-text)' : 'var(--text-secondary)',
+          border: '1px solid var(--border-faint)', display: 'grid', gap: 4,
+        }}
+      >
+        <strong>{totalNew > 0 ? plural(totalNew, 'oferta nueva', 'ofertas nuevas') : 'No aparecieron ofertas nuevas'}</strong>
+        {internet && (
+          <span>
+            🌐 Internet: {plural(internet.new, 'nueva', 'nuevas')} — se revisaron {internet.found}.
+            {internetParts.length > 0 && ` (${internetParts.join(' · ')})`}
+          </span>
+        )}
+        {gmail && (
+          <span>
+            ✉️ Gmail: {plural(gmail.new, 'nueva', 'nuevas')} — {plural(gmail.mails_read, 'mail leído', 'mails leídos')}.
+            {gmailParts.length > 0 && ` (${gmailParts.join(' · ')})`}
+          </span>
+        )}
+      </div>
+      {warnings.map((w) => (
+        <div key={w} role="alert" style={{ padding: '10px 14px', borderRadius: 10, background: 'var(--amber-bg)', color: 'var(--amber-text)', fontSize: '0.86rem', lineHeight: 1.5 }}>
+          {w}
+        </div>
+      ))}
     </div>
+  );
+}
+
+// ── Panel "Etiquetas de Gmail" ────────────────────────────────────────────────
+
+function daysText(days) {
+  if (days === 0) return 'hoy';
+  if (days === 1) return 'hace 1 día';
+  return `hace ${days} días`;
+}
+
+function GmailLabelsPanel({ onClose }) {
+  const qc = useQueryClient();
+  const { data, isLoading, error } = useGmailAlerts(true);
+  const [chosen, setChosen] = useState(null); // null = todavía igual a lo guardado
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+
+  const savedIds = useMemo(() => (data?.selected || []).map((l) => l.id), [data]);
+  const current = chosen ?? savedIds;
+  const dirty = chosen !== null && (chosen.length !== savedIds.length || chosen.some((id) => !savedIds.includes(id)));
+
+  function toggle(id) {
+    setChosen((prev) => {
+      const base = prev ?? savedIds;
+      return base.includes(id) ? base.filter((x) => x !== id) : [...base, id];
+    });
+  }
+
+  async function handleSave() {
+    setSaving(true);
+    setSaveError('');
+    try {
+      await saveGmailAlertLabels(current);
+      setChosen(null);
+      await qc.invalidateQueries({ queryKey: ['gmailAlerts'] });
+    } catch (err) {
+      setSaveError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="card" aria-label="Etiquetas de Gmail" style={{ display: 'grid', gap: 14, padding: '16px 18px' }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+        <div style={{ flex: 1, display: 'grid', gap: 4 }}>
+          <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+            Etiquetas de Gmail que se leen al tocar «Buscar»
+          </h3>
+          <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+            Solo se leen estas etiquetas y solo las alertas de portales conocidos. El contenido de los mails
+            no se manda a ninguna IA y no se guarda: solo puesto, empresa, lugar y link. No se marca nada como leído.
+          </span>
+        </div>
+        <SmallButton onClick={onClose}>Cerrar</SmallButton>
+      </div>
+
+      {isLoading && <span style={{ fontSize: '0.86rem', color: 'var(--text-muted)' }}>Consultando Gmail…</span>}
+      {error && <span role="alert" style={{ fontSize: '0.86rem', color: 'var(--red-text)' }}>{error.message}</span>}
+      {data && !data.connected && (
+        <span role="alert" style={{ fontSize: '0.86rem', color: 'var(--red-text)' }}>
+          Gmail no está conectado. Reconectalo en Configuración → Conexión y CVs.
+        </span>
+      )}
+
+      {data?.connected && (
+        <>
+          <div style={{ display: 'grid', gap: 6 }}>
+            {data.available.length === 0 && (
+              <span style={{ fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+                No hay etiquetas que empiecen con «Búsqueda laboral/Alertas».
+              </span>
+            )}
+            {data.available.map((label) => (
+              <label key={label.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.88rem', color: 'var(--text-primary)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={current.includes(label.id)} onChange={() => toggle(label.id)} />
+                {label.name}
+              </label>
+            ))}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <SmallButton variant="primary" onClick={handleSave} disabled={!dirty || saving}>
+              {saving ? 'Guardando…' : 'Guardar etiquetas'}
+            </SmallButton>
+            {saveError && <span role="alert" style={{ fontSize: '0.82rem', color: 'var(--red-text)' }}>{saveError}</span>}
+          </div>
+
+          {data.selected.length > 0 && (
+            <div style={{ display: 'grid', gap: 4 }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                Última alerta por portal (en las etiquetas elegidas)
+              </span>
+              {data.portals.map((p) => (
+                <span key={p.id} style={{ fontSize: '0.84rem', color: p.stale ? 'var(--amber-text)' : 'var(--text-secondary)' }}>
+                  {p.stale ? '⚠ ' : '✓ '}
+                  <strong>{p.name}:</strong>{' '}
+                  {p.days_since === null
+                    ? 'sin alertas todavía'
+                    : `${daysText(p.days_since)}${p.stale ? ` — más de ${data.stale_days} días sin alertas: fijate si la alerta sigue activa` : ''}`}
+                </span>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -459,9 +626,11 @@ function SavedOfferCard({ offer, busy, onPatch, onAnalyze }) {
 
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <ActionLinkButtons offer={offer} />
-          <SmallButton onClick={onAnalyze} disabled={busy}>
-            {offer.career_session_id ? 'Abrir en Asistente' : 'Analizar en Asistente'}
-          </SmallButton>
+          {canUseAssistant(offer) && (
+            <SmallButton onClick={onAnalyze} disabled={busy}>
+              {offer.career_session_id ? 'Abrir en Asistente' : 'Analizar en Asistente'}
+            </SmallButton>
+          )}
           <SmallButton variant="danger" onClick={() => onPatch({ status: 'dismissed' })} disabled={busy}>
             Quitar
           </SmallButton>
@@ -474,10 +643,16 @@ function SavedOfferCard({ offer, busy, onPatch, onAnalyze }) {
 // ── Piezas comunes ────────────────────────────────────────────────────────────
 
 function OfferCard({ offer, isNew = false, compact = false, children }) {
-  const score = SCORE_STYLE[offer.score] || SCORE_STYLE.C;
+  const gmailOnly = isGmailOnly(offer);
+  const score = gmailOnly
+    ? { bg: 'var(--surface-subtle)', color: 'var(--text-secondary)' }
+    : SCORE_STYLE[offer.score] || SCORE_STYLE.C;
   const meets = splitLines(offer.meets);
   const gaps = splitLines(offer.gaps);
   const meta = [offer.location, offer.source, offer.posted_text].filter(Boolean).join(' · ');
+  const fromInternet = offer.origin !== 'gmail';
+  const fromGmail = offer.origin === 'gmail' || offer.origin === 'both';
+  const hits = offer.keyword_hits || [];
 
   return (
     <article
@@ -485,14 +660,15 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
       style={{ display: 'grid', gridTemplateColumns: '44px 1fr', gap: 14, alignItems: 'start', padding: '14px 16px' }}
     >
       <span
-        aria-label={`Nota ${offer.score || '—'}`}
+        aria-label={gmailOnly ? `Sin nota de IA: ${hits.length} coincidencias con tu perfil` : `Nota ${offer.score || '—'}`}
+        title={gmailOnly ? 'Sin evaluar por IA: el número es cuántas palabras clave de tu perfil coinciden' : undefined}
         style={{
           width: 44, height: 44, borderRadius: 10, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-          fontSize: '1.35rem', fontWeight: 800, background: score.bg, color: score.color,
-          fontFamily: "'Barlow Condensed', sans-serif",
+          fontSize: gmailOnly ? '1.05rem' : '1.35rem', fontWeight: 800, background: score.bg, color: score.color,
+          fontFamily: "'Barlow Condensed', sans-serif", border: gmailOnly ? '1px dashed var(--border)' : 'none',
         }}
       >
-        {offer.score || '—'}
+        {gmailOnly ? `✉${hits.length}` : offer.score || '—'}
       </span>
 
       <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
@@ -500,6 +676,9 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>{offer.title}</h3>
             {isNew && <Tag bg="var(--accent-subtle)" color="var(--accent)">Nueva</Tag>}
+            {fromInternet && <Tag bg="var(--blue-subtle)" color="var(--blue)">🌐 Internet</Tag>}
+            {fromGmail && <Tag bg="var(--surface-subtle)" color="var(--text-secondary)">✉️ {gmailSealText(offer)}</Tag>}
+            {gmailOnly && <Tag bg="var(--amber-bg)" color="var(--amber-text)">Sin evaluar por IA</Tag>}
             {compact && offer.application_status && (
               <Tag bg="var(--surface-subtle)" color="var(--text-secondary)">
                 {APPLICATION_STATUS_LABEL[offer.application_status]}
@@ -509,6 +688,12 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
           <span style={{ fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{offer.company}</span>
           {meta && <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>📍 {meta}</span>}
         </div>
+
+        {gmailOnly && !compact && (
+          <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+            🔑 {hits.length > 0 ? `Coincide con tu perfil: ${hits.join(', ')}` : 'Ninguna palabra clave de tu perfil en el puesto'}
+          </span>
+        )}
 
         {!compact && (meets.length > 0 || gaps.length > 0) && (
           <div style={{ display: 'grid', gap: 3, fontSize: '0.85rem', lineHeight: 1.45 }}>
@@ -558,18 +743,35 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
   );
 }
 
-/** "Ver aviso" (+ aviso si el link no se pudo confirmar) o "Buscar en Google" si no hay link. */
+/** "Ver aviso" (+ aviso si el link no se pudo confirmar) o "Buscar en Google" si no hay link.
+ *  Las de Gmail: el link vino del propio portal (no hace falta confirmarlo) y se
+ *  agrega "Ver mail". No se ofrece "Buscar en Google" con datos sacados de un mail. */
 function ActionLinkButtons({ offer }) {
+  const viewMail = offer.gmail_url
+    ? <LinkButton href={offer.gmail_url} title="Abrir el mail original en Gmail">Ver mail</LinkButton>
+    : null;
+  if (isGmailOnly(offer)) {
+    return (
+      <>
+        {offer.url && <LinkButton href={offer.url} title="Link del aviso tal como vino en el mail">Ver aviso</LinkButton>}
+        {viewMail}
+      </>
+    );
+  }
   if (!offer.url) {
     return (
-      <LinkButton href={googleSearchUrl(offer)} title="No tenemos el link del aviso: lo buscamos en Google">
-        Buscar en Google
-      </LinkButton>
+      <>
+        <LinkButton href={googleSearchUrl(offer)} title="No tenemos el link del aviso: lo buscamos en Google">
+          Buscar en Google
+        </LinkButton>
+        {viewMail}
+      </>
     );
   }
   return (
     <>
       <LinkButton href={offer.url}>Ver aviso</LinkButton>
+      {viewMail}
       {!offer.url_verified && (
         <>
           <span

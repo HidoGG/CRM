@@ -214,6 +214,24 @@ export async function searchJobOffers() {
   return res.json();
 }
 
+/** Panel "Etiquetas de Gmail": disponibles, elegidas y última alerta por portal. */
+export async function fetchGmailAlerts() {
+  return getJson('/gmail-alerts');
+}
+
+export async function saveGmailAlertLabels(labelIds) {
+  const res = await apiFetch(`${API_BASE}/gmail-alerts/labels`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label_ids: labelIds }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'No se pudieron guardar las etiquetas');
+  }
+  return res.json();
+}
+
 export async function updateJobOffer(offerId, patch) {
   const res = await apiFetch(`${API_BASE}/job-offers/${offerId}`, {
     method: 'PATCH',

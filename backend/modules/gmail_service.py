@@ -276,14 +276,19 @@ def _get_credentials():
     if not token_str:
         return None
 
+    # Si el token no se puede leer NO se borra: casi siempre es una clave
+    # CRM_API_KEY distinta (ej. backend local apuntando a la base de producción
+    # sin esa clave). Borrarlo desconectaba Gmail en producción. Reconectar
+    # desde Configuración pisa el token igual.
     try:
         token_dict = _load_token(token_str)
         if not token_dict:
-            _clear_token()
+            print("[gmail_service] No se pudo descifrar el permiso de Gmail "
+                  "(¿CRM_API_KEY distinta?). No se borra.")
             return None
         creds = Credentials.from_authorized_user_info(token_dict, SCOPES)
-    except Exception:
-        _clear_token()
+    except Exception as exc:
+        print(f"[gmail_service] Permiso de Gmail ilegible (no se borra): {exc}")
         return None
 
     if creds and creds.valid:

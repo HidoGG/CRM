@@ -168,6 +168,17 @@ export function useRefresh() {
   };
 }
 
+// Búsquedas: etiquetas de Gmail que se leen (solo se pide al abrir el panel)
+export function useGmailAlerts(enabled) {
+  return useQuery({
+    queryKey: ['gmailAlerts'],
+    queryFn: () => import('./api').then(m => m.fetchGmailAlerts()),
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+}
+
 // Búsquedas: status 'result' (resultados) o 'saved' (mis postulaciones)
 export function useJobOffers(status) {
   return useQuery({

@@ -1,0 +1,645 @@
+"""Búsquedas: ofertas leídas de las alertas de empleo que llegan a Gmail.
+
+REGLA PRINCIPAL: nada que salga de un mail (texto, asunto, puesto, empresa,
+links) se manda a una IA. Todo se procesa acá, con reglas fijas:
+
+- Solo se leen las etiquetas que el dueño eligió y que empiezan con
+  "Búsqueda laboral/Alertas" (nunca la bandeja completa, ni "Respuestas" ni
+  "Postulaciones"). Y dentro de ellas, solo los mails de los portales
+  conocidos (búsqueda de Gmail por remitente/asunto): los códigos de acceso o
+  los "ya recibieron tu postulación" ni siquiera se descargan.
+- Un parser por portal saca puesto, empresa, lugar y link del HTML.
+- El servidor NO abre ningún link: en Bumeran e Indeed los links de rastreo son
+  opacos (podrían ser "darse de baja"); se guarda tal cual el del aviso. SLB y
+  Computrabajo traen el link real dentro del de rastreo y se saca sin abrirlo.
+- No se guarda el cuerpo del mail: solo lo extraído + el ID del mensaje.
+- Puntaje sin IA: palabras clave del perfil + la regla Neuquén / Río Negro.
+- Solo lectura: nunca se marca como leído, ni se mueve ni se borra nada.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
+from html.parser import HTMLParser
+from typing import Callable
+from urllib.parse import parse_qs, unquote, urlparse
+
+from sqlalchemy import text
+from sqlmodel import Session
+
+from modules.database import engine, now_utc
+
+ALERT_LABEL_PREFIX = "Búsqueda laboral/Alertas"
+MAX_MAILS_PER_SEARCH = 30
+FIRST_RUN_DAYS = 15
+STALE_ALERT_DAYS = 14
+
+_SETTING_LABELS = "gmail_alert_labels"            # JSON [{"id": ..., "name": ...}]
+_SETTING_LAST_COMPLETE = "gmail_alerts_last_complete"  # ISO: última lectura completa
+
+
+# ── Texto ────────────────────────────────────────────────────────────────────
+
+_INVISIBLE = re.compile("[­͏​‌‍⁠﻿]")
+
+
+def _clean(value: str | None) -> str:
+    return re.sub(r"\s+", " ", _INVISIBLE.sub("", value or "")).strip()
+
+
+def _plain(value: str | None) -> str:
+    from modules.job_search import _plain as plain  # misma normalización que la deduplicación
+    return plain(value)
+
+
+# ── HTML → lista de piezas (links y textos) ──────────────────────────────────
+
+@dataclass
+class Anchor:
+    href: str
+    attrs: dict
+    texts: list[str]
+    end: int  # posición en la lista de textos donde termina el link
+
+
+class _Tokenizer(HTMLParser):
+    """Recorre el HTML y arma: textos visibles (en orden) y links con sus textos.
+
+    Los comentarios (<!--[if mso]> …) se ignoran: Outlook duplica ahí los links.
+    """
+
+    _SKIP = {"style", "script", "title", "head"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.texts: list[str] = []
+        self.anchors: list[Anchor] = []
+        self._open: Anchor | None = None
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._SKIP:
+            self._skip += 1
+        elif tag == "a":
+            a = dict(attrs)
+            self._open = Anchor(href=(a.get("href") or "").strip(), attrs=a, texts=[], end=0)
+
+    def handle_endtag(self, tag):
+        if tag in self._SKIP:
+            self._skip = max(0, self._skip - 1)
+        elif tag == "a" and self._open is not None:
+            self._open.end = len(self.texts)
+            self.anchors.append(self._open)
+            self._open = None
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        value = _clean(data)
+        if not value:
+            return
+        self.texts.append(value)
+        if self._open is not None:
+            self._open.texts.append(value)
+
+
+def _tokenize(html: str) -> _Tokenizer:
+    tok = _Tokenizer()
+    tok.feed(html or "")
+    tok.close()
+    return tok
+
+
+def _query_param(url: str, name: str) -> str | None:
+    try:
+        values = parse_qs(urlparse(url).query).get(name)
+    except ValueError:
+        return None
+    return unquote(values[0]) if values else None
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _host_is(url: str, *domains: str) -> bool:
+    host = _host(url)
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+_LOCATION_RE = re.compile(r"^[^,]{2,60}, [^,]{2,60}$")
+
+
+def _looks_location(value: str) -> bool:
+    return bool(_LOCATION_RE.match(value or ""))
+
+
+# ── Parsers por portal (funciones puras: HTML → ofertas) ────────────────────
+# Cada oferta: {"title", "company", "location", "url", "posted_text"}
+
+def _offer(title, company="", location="", url=None, posted_text="") -> dict:
+    return {
+        "title": _clean(title)[:300],
+        "company": (_clean(company) or "Confidencial")[:200],
+        "location": _clean(location)[:200],
+        "url": url or None,
+        "posted_text": _clean(posted_text)[:100],
+    }
+
+
+_BUMERAN_CTA = {"postularme", "postulación rápida", "postulacion rapida"}
+
+
+def parse_bumeran(html: str, subject: str = "") -> list[dict]:
+    """Cada aviso es un link que envuelve: Publicado…, puesto, empresa, lugar,
+    jornada, modalidad… y el botón "Postularme" / "Postulación rápida"."""
+    offers = []
+    for a in _tokenize(html).anchors:
+        if not any(t.lower() in _BUMERAN_CTA for t in a.texts):
+            continue
+        posted = next((t for t in a.texts if t.lower().startswith("publicado")), "")
+        rest = [t for t in a.texts if t.lower() not in _BUMERAN_CTA and t != posted]
+        if not rest:
+            continue
+        title = rest[0]
+        if len(rest) >= 2 and _looks_location(rest[1]) and not (len(rest) >= 3 and _looks_location(rest[2])):
+            company, location = "", rest[1]  # aviso confidencial (sin empresa)
+        else:
+            company = rest[1] if len(rest) >= 2 else ""
+            location = rest[2] if len(rest) >= 3 and _looks_location(rest[2]) else ""
+        offers.append(_offer(title, company, location, a.href or None, posted))
+    return offers
+
+
+# Código de provincia de los avisos de Halliburton ("Neuquen, Q, AR, 8300").
+_AR_PROVINCE_CODE = {
+    "Q": "Neuquén", "R": "Río Negro", "U": "Chubut", "Z": "Santa Cruz", "M": "Mendoza",
+    "L": "La Pampa", "B": "Buenos Aires", "C": "Capital Federal", "X": "Córdoba",
+    "S": "Santa Fe", "A": "Salta", "V": "Tierra del Fuego",
+}
+
+
+def parse_halliburton(html: str, subject: str = "") -> list[dict]:
+    """Links con class "agentjoblink":
+    "Argentina - Neuquén - Wireline Engineer Sr - Wireline and Perforating - Neuquen, Q, AR, 8300"."""
+    offers = []
+    for a in _tokenize(html).anchors:
+        if "agentjoblink" not in (a.attrs.get("class") or "") or not a.texts:
+            continue
+        label = " ".join(a.texts)
+        parts = [p.strip() for p in label.split(" - ")]
+        title, location = label, ""
+        if len(parts) >= 4 and parts[0].lower() == "argentina":
+            title = " - ".join(parts[2:-1])
+            tail = [p.strip() for p in parts[-1].split(",")]
+            province = _AR_PROVINCE_CODE.get(tail[1].upper()) if len(tail) >= 2 else None
+            location = f"{parts[1]}, {province}" if province else parts[1]
+        url = a.href if a.href.startswith("http") else None
+        offers.append(_offer(title, "Halliburton", location, url))
+    return offers
+
+
+def parse_slb(html: str, subject: str = "") -> list[dict]:
+    """Tarjeta: puesto, lugar, "Relevant Skills"…, botón "Apply Now". El link real
+    viene en el parámetro `n` del link de rastreo (se lee, no se abre)."""
+    tok = _tokenize(html)
+    offers = []
+    prev_end = 0
+    for a in tok.anchors:
+        if " ".join(a.texts).lower() != "apply now":
+            continue
+        start = a.end - len(a.texts)
+        card = tok.texts[prev_end:start]
+        prev_end = a.end
+        cut = next((i for i, t in enumerate(card) if t.lower() == "relevant skills"), len(card))
+        head = [t for t in card[:cut] if not t.lower().startswith(("this job is a", "based on your", "slb careers"))]
+        if not head:
+            continue
+        title = head[-2] if len(head) >= 2 else head[-1]
+        location = head[-1] if len(head) >= 2 else ""
+        real = _query_param(a.href, "n")
+        url = real if real and _host_is(real, "eightfold.ai", "slb.com") else (a.href or None)
+        offers.append(_offer(title, "SLB", location, url))
+    return offers
+
+
+def _baker_location(raw: str) -> str:
+    # "(AR-COMODORO RIVADAVIA-AV HIPÓLITO IRIGOYEN 5551)" → "Comodoro Rivadavia"
+    value = raw.strip().strip("()").strip()
+    value = re.sub(r"^[A-Z]{2}-", "", value)
+    return value.split("-")[0].strip().title()
+
+
+def parse_baker(html: str, subject: str = "") -> list[dict]:
+    """Links directos a Workday con el puesto; el lugar va después, entre paréntesis."""
+    tok = _tokenize(html)
+    offers = []
+    for a in tok.anchors:
+        if not (_host_is(a.href, "myworkdayjobs.com") and "/job/" in a.href) or not a.texts:
+            continue
+        after = tok.texts[a.end] if a.end < len(tok.texts) else ""
+        location = _baker_location(after) if after.startswith("(") else ""
+        offers.append(_offer(" ".join(a.texts), "Baker Hughes", location, a.href))
+    return offers
+
+
+def parse_computrabajo(html: str, subject: str = "") -> list[dict]:
+    """Cada aviso es un link (de rastreo) con: puesto, empresa, [Empresa verificada],
+    lugar, fecha. El link real viene en el parámetro `url`."""
+    offers = []
+    for a in _tokenize(html).anchors:
+        real = _query_param(a.href, "url") if _host_is(a.href, "go.computrabajo.com") else a.href
+        if not real or not _host_is(real, "computrabajo.com") or "/oferta-de-trabajo-" not in real:
+            continue
+        texts = [t for t in a.texts if "verificada" not in t.lower()]
+        if not texts:
+            continue
+        url = real.split("?")[0]
+        offers.append(_offer(
+            texts[0],
+            texts[1] if len(texts) >= 2 else "",
+            texts[2] if len(texts) >= 3 else "",
+            url,
+            texts[3] if len(texts) >= 4 else "",
+        ))
+    return offers
+
+
+def _split_indeed_subject(subject: str) -> tuple[str, str]:
+    """"GESTOR SALA DE CONTROL en YPF" → ("GESTOR SALA DE CONTROL", "YPF").
+    Se corta en el ÚLTIMO " en " (un puesto puede decir "Operario en planta")."""
+    subject = _clean(subject)
+    idx = subject.rfind(" en ")
+    if idx <= 0:
+        return subject, ""
+    return subject[:idx].strip(), subject[idx + 4:].strip()
+
+
+def parse_indeed(html: str, subject: str = "") -> list[dict]:
+    """1 aviso por mail: puesto y empresa en el asunto; el lugar va en el cuerpo,
+    después del link con el puesto y el nombre de la empresa."""
+    title, company = _split_indeed_subject(subject)
+    if not title:
+        return []
+    tok = _tokenize(html)
+    target = _plain(title)
+    url, location = None, ""
+    for a in tok.anchors:
+        if _plain(" ".join(a.texts)) != target:
+            continue
+        url = a.href or None
+        following = tok.texts[a.end:a.end + 3]
+        if following and company and _plain(following[0]) == _plain(company):
+            following = following[1:]
+        if following and _looks_location(following[0]):
+            location = following[0]
+        break
+    return [_offer(title, company, location, url)]
+
+
+@dataclass(frozen=True)
+class Portal:
+    id: str
+    name: str
+    senders: tuple[str, ...]
+    query: str                      # búsqueda de Gmail que trae SOLO las alertas
+    subject_hint: str | None        # texto que tiene que estar en el asunto
+    parser: Callable[[str, str], list[dict]]
+
+
+PORTALS: tuple[Portal, ...] = (
+    Portal("bumeran", "Bumeran", ("no_reply@bumeran.com",),
+           '(from:no_reply@bumeran.com subject:"Postulate a")', "postulate a", parse_bumeran),
+    Portal("halliburton", "Halliburton", ("halliburton-jobnotification@noreply.jobs2web.com",),
+           "(from:halliburton-jobnotification@noreply.jobs2web.com)", None, parse_halliburton),
+    Portal("slb", "SLB", ("careers@careers.slb.com",),
+           '(from:careers@careers.slb.com subject:"job is a match")', "job is a match", parse_slb),
+    Portal("baker", "Baker Hughes", ("bakerhughes@myworkday.com",),
+           '(from:bakerhughes@myworkday.com subject:"Job Alert")', "job alert", parse_baker),
+    Portal("computrabajo", "Computrabajo", ("alertas@computrabajo.com", "empleos_ar@computrabajo.com"),
+           "(from:alertas@computrabajo.com OR from:empleos_ar@computrabajo.com)", None, parse_computrabajo),
+    Portal("indeed", "Indeed", ("donotreply@match.indeed.com",),
+           "(from:donotreply@match.indeed.com)", None, parse_indeed),
+)
+
+
+def identify_portal(sender: str, subject: str) -> Portal | None:
+    address = parseaddr(sender or "")[1].lower()
+    for portal in PORTALS:
+        if address in portal.senders:
+            if portal.subject_hint and portal.subject_hint not in _plain(subject):
+                return None
+            return portal
+    return None
+
+
+# ── Puntaje sin IA y zona ────────────────────────────────────────────────────
+
+# (nombre que se muestra, patrón sobre el texto sin acentos). Incluye el
+# equivalente en inglés porque Halliburton, SLB y Baker publican en inglés.
+_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("petróleo", r"\bpetrol\w*|\boil\b"),
+    ("gas", r"\bgas\b"),
+    ("pulling", r"\bpulling\b"),
+    ("workover", r"\bworkover\b"),
+    ("torre", r"\btorre\b|\brig\b"),
+    ("hidráulica", r"\bhidraul\w*|\bhydraulic\w*"),
+    ("mantenimiento", r"\bmantenimiento\b|\bmaintenance\b"),
+    ("instrumentación", r"\binstrument\w*"),
+    ("automatización", r"\bautomatiz\w*|\bautomation\b"),
+    ("HSE", r"\bhse\b"),
+)
+
+
+def keyword_hits(title: str | None) -> list[str]:
+    value = _plain(title)
+    return [name for name, pattern in _KEYWORDS if re.search(pattern, value)]
+
+
+_ZONE_WORDS = (
+    "neuquen", "rio negro", "anelo", "plottier", "centenario", "cutral co", "plaza huincul",
+    "rincon de los sauces", "zapala", "chos malal", "junin de los andes", "san martin de los andes",
+    "villa la angostura", "vaca muerta", "senillosa", "cipolletti", "allen", "general roca",
+    "gral roca", "villa regina", "catriel", "cinco saltos", "fernandez oro", "bariloche",
+    "viedma", "choele choel", "el bolson", "sierra grande", "san antonio oeste", "chichinales",
+)
+
+
+def in_zone(location: str | None, title: str | None = "") -> bool | None:
+    """True = Neuquén / Río Negro; False = otra zona; None = no se sabe (se deja)."""
+    blob = f" {_plain(location)} {_plain(title)} "
+    if any(f" {w} " in blob for w in _ZONE_WORDS):
+        return True
+    return None if not _plain(location) else False
+
+
+# ── Ajustes: etiquetas elegidas ──────────────────────────────────────────────
+
+def _get_setting(db: Session, key: str) -> str | None:
+    row = db.execute(text("SELECT value FROM system_settings WHERE key = :k"), {"k": key}).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def _set_setting(db: Session, key: str, value: str) -> None:
+    db.execute(text("""
+        INSERT INTO system_settings (key, value) VALUES (:k, :v)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"k": key, "v": value})
+
+
+def is_alert_label(name: str | None) -> bool:
+    return bool(name) and name.startswith(ALERT_LABEL_PREFIX) and '"' not in name
+
+
+def get_selected_labels() -> list[dict]:
+    with Session(engine) as db:
+        raw = _get_setting(db, _SETTING_LABELS)
+    try:
+        labels = json.loads(raw) if raw else []
+    except json.JSONDecodeError:
+        return []
+    # Defensa extra: aunque algo raro se haya guardado, nunca se lee otra etiqueta.
+    return [l for l in labels if isinstance(l, dict) and l.get("id") and is_alert_label(l.get("name"))]
+
+
+def _available_labels(service) -> list[dict]:
+    resp = service.users().labels().list(userId="me").execute()
+    labels = [
+        {"id": l["id"], "name": l["name"]}
+        for l in resp.get("labels", [])
+        if l.get("type") == "user" and is_alert_label(l.get("name"))
+    ]
+    return sorted(labels, key=lambda l: l["name"].lower())
+
+
+def save_selected_labels(label_ids: list[str]) -> list[dict]:
+    """Guarda las etiquetas elegidas. Solo acepta etiquetas de alertas que existan."""
+    from modules import gmail_service
+
+    service = gmail_service._build_service()
+    available = {l["id"]: l for l in _available_labels(service)}
+    chosen = [available[i] for i in dict.fromkeys(label_ids) if i in available]
+    with Session(engine) as db:
+        _set_setting(db, _SETTING_LABELS, json.dumps(chosen, ensure_ascii=False))
+        db.commit()
+    return chosen
+
+
+def _labels_query(labels: list[dict]) -> str:
+    return " OR ".join(f'label:"{l["name"]}"' for l in labels)
+
+
+def _portals_query() -> str:
+    return " OR ".join(p.query for p in PORTALS)
+
+
+def get_status() -> dict:
+    """Para el panel "Etiquetas de Gmail": etiquetas disponibles, elegidas y
+    fecha de la última alerta de cada portal (solo ID y fecha, sin abrir mails)."""
+    from modules import gmail_service
+
+    selected = get_selected_labels()
+    try:
+        service = gmail_service._build_service()
+        available = _available_labels(service)
+    except gmail_service.GmailAuthError:
+        return {"connected": False, "available": [], "selected": selected, "portals": []}
+
+    portals = []
+    now = datetime.now(timezone.utc)
+    for portal in PORTALS:
+        last_at = None
+        if selected:
+            resp = service.users().messages().list(
+                userId="me", q=f"({_labels_query(selected)}) {portal.query}", maxResults=1,
+            ).execute()
+            ids = [m["id"] for m in resp.get("messages", [])]
+            if ids:
+                meta = service.users().messages().get(userId="me", id=ids[0], format="minimal").execute()
+                last_at = datetime.fromtimestamp(int(meta["internalDate"]) / 1000, tz=timezone.utc)
+        days = (now - last_at).days if last_at else None
+        portals.append({
+            "id": portal.id,
+            "name": portal.name,
+            "last_alert_at": last_at.isoformat() if last_at else None,
+            "days_since": days,
+            "stale": days is None or days > STALE_ALERT_DAYS,
+        })
+    return {"connected": True, "available": available, "selected": selected, "portals": portals,
+            "stale_days": STALE_ALERT_DAYS}
+
+
+# ── Lectura ──────────────────────────────────────────────────────────────────
+
+def _find_part(payload: dict, mime: str) -> str | None:
+    if (payload.get("mimeType") or "").lower() == mime and payload.get("body", {}).get("data"):
+        data = payload["body"]["data"]
+        return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+    for part in payload.get("parts") or []:
+        found = _find_part(part, mime)
+        if found:
+            return found
+    return None
+
+
+def _gmail_link(message_id: str, account: str) -> str:
+    base = "https://mail.google.com/mail/"
+    return f"{base}?authuser={account}#all/{message_id}" if account else f"{base}u/0/#all/{message_id}"
+
+
+def short_label(name: str | None) -> str:
+    return (name or "").removeprefix(ALERT_LABEL_PREFIX).strip(" /") or (name or "")
+
+
+def _store_offer(db: Session, offer: dict, meta: dict) -> str:
+    """Guarda una oferta de Gmail. Devuelve 'new', 'merged' (ya estaba la de
+    internet: queda una sola tarjeta con los dos sellos) o 'known'."""
+    from modules.job_search import dedupe_key, url_key
+
+    dkey = dedupe_key(offer["company"], offer["title"])
+    ukey = url_key(offer["url"])
+    existing = db.execute(text("""
+        SELECT id, origin FROM job_offers
+        WHERE dedupe_key = :dkey OR (CAST(:ukey AS TEXT) IS NOT NULL AND url_key = :ukey)
+        ORDER BY id LIMIT 1
+    """), {"dkey": dkey, "ukey": ukey}).fetchone()
+    if existing:
+        if existing[1] == "internet":
+            db.execute(text("""
+                UPDATE job_offers SET origin = 'both', gmail_message_id = :mid, gmail_label = :label,
+                       gmail_url = :gurl, updated_at = :now
+                WHERE id = :id
+            """), {"id": existing[0], "mid": meta["message_id"], "label": meta["label"],
+                   "gurl": meta["gmail_url"], "now": meta["run_at"]})
+            return "merged"
+        return "known"
+    hits = keyword_hits(offer["title"])
+    row = db.execute(text("""
+        INSERT INTO job_offers (title, company, location, source, url, url_key, dedupe_key, posted_text,
+                                score, keyword_score, ai_evaluated, origin, gmail_message_id, gmail_label,
+                                gmail_url, url_verified, status, search_run_at, created_at, updated_at)
+        VALUES (:title, :company, :location, :source, :url, :ukey, :dkey, :posted,
+                NULL, :kscore, FALSE, 'gmail', :mid, :label,
+                :gurl, FALSE, 'result', :run_at, :run_at, :run_at)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+    """), {
+        "title": offer["title"], "company": offer["company"], "location": offer["location"],
+        "source": meta["portal"], "url": offer["url"] if ukey else None, "ukey": ukey, "dkey": dkey,
+        "posted": offer["posted_text"], "kscore": len(hits), "mid": meta["message_id"],
+        "label": meta["label"], "gurl": meta["gmail_url"], "run_at": meta["run_at"],
+    }).fetchone()
+    return "new" if row else "known"
+
+
+def read_alerts(run_at: datetime | None = None) -> dict:
+    """Lee las alertas nuevas de las etiquetas elegidas y guarda las ofertas.
+
+    La primera vez mira los últimos 15 días; después, desde la última lectura
+    completa (con 2 días de margen). Los mails ya procesados se saltean por ID.
+    Como mucho 30 mails por búsqueda: si quedan más, siguen la próxima vez.
+    """
+    from modules import gmail_service
+
+    run_at = run_at or now_utc()
+    selected = get_selected_labels()
+    if not selected:
+        return {"skipped": "no_labels"}
+    label_names = {l["id"]: l["name"] for l in selected}
+
+    with Session(engine) as db:
+        last_complete = _get_setting(db, _SETTING_LAST_COMPLETE)
+    since = run_at - timedelta(days=FIRST_RUN_DAYS)
+    if last_complete:
+        try:
+            since = datetime.fromisoformat(last_complete) - timedelta(days=2)
+        except ValueError:
+            pass
+
+    service = gmail_service._build_service()
+    account = gmail_service.get_profile_email()
+    query = f"({_labels_query(selected)}) ({_portals_query()}) after:{int(since.timestamp())}"
+
+    # 1) IDs que coinciden (sin abrir nada) y cuáles faltan procesar
+    new_ids: list[str] = []
+    truncated = False
+    page_token = None
+    with Session(engine) as db:
+        while True:
+            resp = service.users().messages().list(
+                userId="me", q=query, maxResults=100, pageToken=page_token,
+            ).execute()
+            ids = [m["id"] for m in resp.get("messages", [])]
+            if ids:
+                done = {r[0] for r in db.execute(
+                    text("SELECT message_id FROM gmail_alert_messages WHERE message_id = ANY(:ids)"),
+                    {"ids": ids},
+                ).fetchall()}
+                for mid in ids:
+                    if mid in done:
+                        continue
+                    if len(new_ids) >= MAX_MAILS_PER_SEARCH:
+                        truncated = True
+                        break
+                    new_ids.append(mid)
+            page_token = resp.get("nextPageToken")
+            if truncated or not page_token:
+                break
+
+    summary = {"mails_read": 0, "offers_found": 0, "new": 0, "merged": 0, "already_known": 0,
+               "other_zone": 0, "unreadable": 0, "truncated": truncated, "labels": len(selected)}
+
+    # 2) Cada mail nuevo: parser del portal → ofertas (nada sale del servidor)
+    with Session(engine) as db:
+        for mid in new_ids:
+            msg = service.users().messages().get(userId="me", id=mid, format="full").execute()
+            payload = msg.get("payload", {})
+            headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+            subject = headers.get("subject", "")
+            portal = identify_portal(headers.get("from", ""), subject)
+            mail_date = datetime.fromtimestamp(int(msg.get("internalDate", "0")) / 1000, tz=timezone.utc)
+            label = next((label_names[l] for l in msg.get("labelIds", []) if l in label_names), None)
+            meta = {"message_id": mid, "label": label, "gmail_url": _gmail_link(mid, account),
+                    "portal": portal.name if portal else "", "run_at": run_at}
+
+            found = 0
+            if portal:
+                summary["mails_read"] += 1
+                html = _find_part(payload, "text/html") or ""
+                try:
+                    offers = portal.parser(html, subject) if html else []
+                except Exception as exc:  # un formato raro no corta la búsqueda
+                    print(f"[gmail_alerts] No se pudo leer un mail de {portal.name}: {exc!r}")
+                    offers = []
+                found = len(offers)
+                summary["offers_found"] += found
+                if not offers:
+                    # El portal cambió el formato: igual se muestra, con "Ver mail"
+                    summary["unreadable"] += 1
+                    offers = [_offer(subject or f"Alerta de {portal.name}", portal.name, "", None,
+                                     "No se pudo leer el mail: abrilo con «Ver mail»")]
+                for offer in offers:
+                    if in_zone(offer["location"], offer["title"]) is False:
+                        summary["other_zone"] += 1
+                        continue
+                    result = _store_offer(db, offer, meta)
+                    summary[{"new": "new", "merged": "merged", "known": "already_known"}[result]] += 1
+
+            db.execute(text("""
+                INSERT INTO gmail_alert_messages (message_id, portal, label_name, mail_date, offers_found)
+                VALUES (:mid, :portal, :label, :date, :found)
+                ON CONFLICT (message_id) DO NOTHING
+            """), {"mid": mid, "portal": portal.id if portal else None, "label": label,
+                   "date": mail_date, "found": found})
+
+        if not truncated:
+            _set_setting(db, _SETTING_LAST_COMPLETE, run_at.isoformat())
+        db.commit()
+    return summary
