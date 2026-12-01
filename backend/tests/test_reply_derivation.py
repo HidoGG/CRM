@@ -2,7 +2,7 @@
 Los textos son los de respuestas reales que recibió Gabriel."""
 from modules.reply_derivation import Derivation, detect_derivation, strip_quoted
 
-OWN = "gabriel.hid.orl@gmail.com"
+OWN = "yo@example.com"
 
 SACDE = """Hola, ¡muchas gracias por escribirnos!
 Somos SACDE una empresa argentina líder en servicios de ingeniería y construcción comprometida con el desarrollo del país.
@@ -18,7 +18,7 @@ Saludos cordiales,
 Dpto Recursos Humanos
 
 -----Original Message-----
-From: gabriel.hid.orl@gmail.com <gabriel.hid.orl@gmail.com>
+From: yo@example.com <yo@example.com>
 Sent: Friday, November 20, 2026 1:40 PM
 To: Carina Tumini <CTumini@onetetra.com>
 Subject: Técnico Superior en Petróleo y Gas | Gabriel Hidalgo
@@ -95,3 +95,27 @@ def test_lineas_citadas_con_mayor_se_ignoran():
     body = "Gracias, lo vemos.\n> Por favor enviar CV a viejo@empresa.com"
     assert strip_quoted(body).strip() == "Gracias, lo vemos."
     assert detect_derivation(body) is None
+
+
+def _msg(sender, text):
+    import base64
+    data = base64.urlsafe_b64encode(text.encode()).decode()
+    return {"payload": {"headers": [{"name": "From", "value": sender}],
+                        "mimeType": "text/plain", "body": {"data": data}}}
+
+
+def test_primera_respuesta_del_hilo_y_si_contesto_despues():
+    from modules.engagement_service import _first_reply_in_thread
+    thread = {"messages": [
+        _msg("Yo <yo@example.com>", "Adjunto mi CV"),
+        _msg("RRHH <rrhh@empresa.com>", "Postulate en el enlace: https://empresa.com/empleos"),
+        _msg("Yo <yo@example.com>", "Listo, ya me postulé"),
+    ]}
+    body, sender, done = _first_reply_in_thread(thread, OWN)
+    assert "empresa.com/empleos" in body and sender == "rrhh@empresa.com" and done is True
+
+
+def test_hilo_sin_respuesta():
+    from modules.engagement_service import _first_reply_in_thread
+    thread = {"messages": [_msg("Yo <yo@example.com>", "Adjunto mi CV")]}
+    assert _first_reply_in_thread(thread, OWN) is None

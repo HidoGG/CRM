@@ -30,24 +30,26 @@ Licencia: B1 vigente | Disponibilidad inmediata | Acepta régimen rotativo
 1. Fluodinámica S.A. — Jun 2025 – Sep 2025 (contrato temporal, Neuquén; empresa de
    hidráulica industrial)
    Puesto: Vendedor Técnico (así figura en el recibo de sueldo)
-   • Tareas: PENDIENTES DE CONFIRMAR por Gabriel. No describir tareas de este trabajo.
-   (NO presentarlo como técnico hidráulico, técnico de mantenimiento ni soporte técnico.)
+   • Asesoramiento técnico a clientes de Oil & Gas e industria en la selección de mangueras y
+     componentes hidráulicos
+   • Asistencia en el armado de mangueras hidráulicas y en las pruebas de presión y estanqueidad
+   (Son las ÚNICAS tareas: nada de stock, logística, "certificación" de mangueras ni
+   diagnóstico. NO presentarlo como técnico hidráulico, técnico de mantenimiento ni soporte
+   técnico: era Vendedor Técnico que asistía en armado y pruebas.)
 
 2. DLS Argentina — Dic 2023 – Mar 2025 (Comodoro Rivadavia)
    Peón Práctico Pulling Cat. IV, habilitado para Enganchador, cubriendo el puesto
    Categoría: Ingresante Cat. I → Peón Práctico Pulling Cat. IV (su categoría NUNCA fue
    "Enganchador": cubría el puesto estando habilitado. Respaldo: Calificación de Competencias
    Pulling Enganchador, nov 2024)
-   • Maniobras críticas en torre y boca de pozo bajo estándares HSE (Pulling pesado)
-   • Cubriendo el puesto de Enganchador: enganche y desenganche de varillas y tubing en
-     altura; corrida y corte de cable de aparejo y pistoneo
-   • Montaje y desmontaje de BOP, participación en pruebas de certificación en boca de pozo
-   • Mantenimiento preventivo de equipos de pozo
-   • Gestión de fluidos de completación y control de niveles en pileta
-   • Aplicación de protocolos Well Control y HSE en todas las etapas de la operación
-   • Diagramas rotativos
-   (NO hacía mantenimiento de bombas de ahogo ni hay respaldo de "sistemas hidráulicos de
-   alta presión": no mencionarlos.)
+   • Maniobras en torre y boca de pozo en operaciones de Pulling pesado, bajo estándares HSE
+   • Cobertura del puesto de Enganchador: enganche y desenganche de varillas y tubulares en
+     altura; colocación, corrida y corte de cable de aparejo y pistoneo
+   • Montaje y desmontaje de BOP; participación en pruebas en boca de pozo
+   • Manejo de fluidos de completación y control de niveles en pileta
+   • Aplicación de protocolos de Well Control y HSE en todas las etapas, bajo diagramas rotativos
+   (NO hacía mantenimiento: ni "mantenimiento preventivo de equipos de pozo", ni de bombas de
+   ahogo, ni "sistemas hidráulicos de alta presión". No mencionarlos.)
    (Motivo de salida — dato de contexto, NO va en el CV: reducción masiva de personal,
    ~60 personas, causa externa)
 
@@ -59,20 +61,24 @@ Licencia: B1 vigente | Disponibilidad inmediata | Acepta régimen rotativo
 Son cursos APROBADOS, sin vencimiento: nunca escribir "vigente", "al día", "renovada" ni
 "actualizada". Nombrar cada curso con su institución, horas y año; nunca un total de horas.
 • Formación técnica: Control de Pozos — ITP, 32 hs (2021) · Coiled Tubing — ITP, 32 hs (2021) ·
-  Well Control Introductorio — PAE (2023) · Especialización Workover y Pulling — Global Training
-  Technology (2023)
+  Well Control Introductorio — PAE (2023) · Nivelación, Introducción General y Especialización
+  Workover y Pulling — Global Training Technology (2023)
 • Fundación YPF (2021, 84 hs c/u): Instrumentación Industrial · Automatización · Instalaciones
   Eléctricas · Energías Renovables
 • Capacitaciones en DLS (2023–2025): Calificación de Competencias Pulling Enganchador (nov 2024) ·
   Montaje y desmontaje de BOP · Trabajo en Altura (última renovación feb 2025) · Ácido Sulfhídrico
-  Básico (H2S) · RCP y Primeros Auxilios · SSMA, Medio Ambiente y Calidad
+  Básico (H2S) · RCP y Primeros Auxilios · Módulo SSMA · Salud Ocupacional · Gestión de
+  Medioambiente · Gestión de la Calidad
 (El curso de H2S se llama "Ácido Sulfhídrico Básico (H2S)": NUNCA "H2S Alive".)
 
 ━━━ COMPETENCIAS TÉCNICAS ━━━
 • Operaciones de pozo: Pulling pesado, BOP, tubulares, varillas, pistoneo, fluidos de completación
-• Equipos de pozo: montaje y desmontaje de BOP, mantenimiento preventivo de equipos de pozo
-• Instrumentación: sensores, transmisores, lazos de control, calibración de instrumentos
-• Automatización: control discreto y continuo, instalaciones eléctricas industriales
+• Equipos de pozo: montaje y desmontaje de BOP, cable de aparejo
+• Hidráulica (Fluodinámica): asesoramiento en selección de mangueras y componentes; asistencia en
+  armado de mangueras y pruebas de presión y estanqueidad
+• Instrumentación y automatización: formación de nivel inicial (Fundación YPF) y materias del
+  título (Automatismos y Control, Mediciones e Instalaciones Eléctricas). SIN experiencia laboral
+  en el área: no afirmar que calibró instrumentos ni que trabajó con lazos de control.
 • Seguridad HSE: Control de Pozos / Well Control, H2S, trabajo en altura, análisis de riesgo
 • Software: AutoCAD, MS Office, Google Workspace | Inglés técnico (lectura)
 • Programación: POO, bases de datos (UTN, en curso)"""
