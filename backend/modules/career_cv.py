@@ -73,7 +73,7 @@ persona con nombre propio.
   MAL: "Gabriel Hidalgo es un técnico especializado en sistemas hidráulicos... Busca incorporarse
   como Operador Especialista en Kompass." (tercera persona + implica que el cargo ya es suyo)
   BIEN: "Técnico Superior en Petróleo y Gas con experiencia en intervención de pozos (Pulling), con
-  certificaciones en Control de Pozos y H2S Alive. Orientado a roles de flowback y pruebas de
+  formación en Control de Pozos y Coiled Tubing. Orientado a roles de flowback y pruebas de
   producción en la cuenca neuquina."
 
 [EXPERIENCIA]
@@ -116,7 +116,7 @@ a) Nombra el PUESTO o LA TAREA GLOBAL que ofrece {empresa} (ej. "Flow Back", "Op
    [PERFIL] como objetivo explícito ("orientado a roles de X") — NUNCA en [COMPETENCIAS] ni en
    [EXPERIENCIA] como si ya lo supiera hacer.
 b) Nombra una tarea, herramienta o equipo puntual que el PERFIL REAL de Gabriel (arriba) prueba
-   que manejó (ej. "piletas", "líneas de alta presión", "BOP"): es una competencia real, va
+   que manejó (ej. "piletas", "varillas y tubing", "BOP"): es una competencia real, va
    literal en [COMPETENCIAS] o [EXPERIENCIA].
 c) Describe una condición o beneficio de la EMPRESA (ej. "ofrecen capacitación", régimen de
    turnos): no es una habilidad de Gabriel, no la pongas como si lo fuera.
@@ -127,7 +127,7 @@ Además, siempre:
 2. No copies frases textuales del aviso como si fueran logros de Gabriel: adaptá SU experiencia
    real al vocabulario del puesto, sin afirmar que hizo algo que no hizo.
 3. Si el AVISO o el ANÁLISIS DEL ASESOR señalan una certificación concreta de Gabriel como relevante (ej.
-   "Well Control"), esa certificación tiene que aparecer en [CERTIFICACIONES] — no se puede
+   "Coiled Tubing"), esa certificación tiene que aparecer en [CERTIFICACIONES] — no se puede
    omitir si es real y fue señalada como relevante.
 
 ━━━ REGLAS DE FORMATO Y ESTRUCTURA ━━━

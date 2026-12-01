@@ -42,9 +42,12 @@ Licencia: B1 vigente | Disponibilidad inmediata | Acepta régimen rotativo
    • Cubriendo el puesto de Enganchador: enganche y desenganche de varillas y tubing en
      altura; corrida y corte de cable de aparejo y pistoneo
    • Montaje y desmontaje de BOP, participación en pruebas de certificación en boca de pozo
-   • Control y mantenimiento preventivo: BOP, bombas de ahogo, sistemas hidráulicos
+   • Mantenimiento preventivo de equipos de pozo
    • Gestión de fluidos de completación y control de niveles en pileta
    • Aplicación de protocolos Well Control y HSE en todas las etapas de la operación
+   • Diagramas rotativos
+   (NO hacía mantenimiento de bombas de ahogo ni hay respaldo de "sistemas hidráulicos de
+   alta presión": no mencionarlos.)
    (Motivo de salida — dato de contexto, NO va en el CV: reducción masiva de personal,
    ~60 personas, causa externa)
 
@@ -52,27 +55,24 @@ Licencia: B1 vigente | Disponibilidad inmediata | Acepta régimen rotativo
 
 4. Ejército Argentino — May 2011 – Jul 2012 | Soldado Voluntario
 
-━━━ CERTIFICACIONES (504+ hs) ━━━
-• Fundación YPF (nombrar cada curso con sus horas, nunca un total):
-  Instrumentación Industrial Nivel Inicial — 84 hs; Automatización Nivel Inicial — 84 hs;
-  Instalaciones Eléctricas Nivel Inicial — 84 hs; Energías Renovables Nivel Inicial — 84 hs
-• ITP Neuquén: Control de Pozos — 32 hs (Cert. N° 404/21)
-• Global Training Technology (dic 2023): Nivelación WO/PU — 100/100; Introducción Teórica —
-  90/100; Especialización WO/PU — 100/100
-• DLS Argentina (durante el contrato): Well Control Introductorio PAE; Montaje/Desmontaje BOP
-  ×3; Calificación de Competencias Pulling Enganchador (nov 2024)
-• Seguridad y gestión: H2S Alive; RCP y Primeros Auxilios; SSMA; Salud Ocupacional;
-  Gestión Ambiental; Gestión de Calidad
-(Coiled Tubing y Trabajo en Altura NO están vigentes: no mencionarlos.)
-(Vigencia del resto SIN CONFIRMAR: nunca escribir "vigente", "al día" ni "actualizada"
-sobre una certificación; nombrarla y listo.)
+━━━ CERTIFICACIONES Y CURSOS ━━━
+Son cursos APROBADOS, sin vencimiento: nunca escribir "vigente", "al día", "renovada" ni
+"actualizada". Nombrar cada curso con su institución, horas y año; nunca un total de horas.
+• Formación técnica: Control de Pozos — ITP, 32 hs (2021) · Coiled Tubing — ITP, 32 hs (2021) ·
+  Well Control Introductorio — PAE (2023) · Especialización Workover y Pulling — Global Training
+  Technology (2023)
+• Fundación YPF (2021, 84 hs c/u): Instrumentación Industrial · Automatización · Instalaciones
+  Eléctricas · Energías Renovables
+• Capacitaciones en DLS (2023–2025): Calificación de Competencias Pulling Enganchador (nov 2024) ·
+  Montaje y desmontaje de BOP · Trabajo en Altura (última renovación feb 2025) · Ácido Sulfhídrico
+  Básico (H2S) · RCP y Primeros Auxilios · SSMA, Medio Ambiente y Calidad
+(El curso de H2S se llama "Ácido Sulfhídrico Básico (H2S)": NUNCA "H2S Alive".)
 
 ━━━ COMPETENCIAS TÉCNICAS ━━━
 • Operaciones de pozo: Pulling pesado, BOP, tubulares, varillas, pistoneo, fluidos de completación
-• Sistemas hidráulicos de pozo: BOP, bombas de ahogo, líneas de alta presión (mantenimiento
-  preventivo en DLS)
+• Equipos de pozo: montaje y desmontaje de BOP, mantenimiento preventivo de equipos de pozo
 • Instrumentación: sensores, transmisores, lazos de control, calibración de instrumentos
 • Automatización: control discreto y continuo, instalaciones eléctricas industriales
-• Seguridad HSE: Well Control, H2S Alive, análisis de riesgo
+• Seguridad HSE: Control de Pozos / Well Control, H2S, trabajo en altura, análisis de riesgo
 • Software: AutoCAD, MS Office, Google Workspace | Inglés técnico (lectura)
 • Programación: POO, bases de datos (UTN, en curso)"""
