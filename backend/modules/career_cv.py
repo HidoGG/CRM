@@ -98,7 +98,7 @@ honestidad abajo)
 **Título Académico** — Institución | Fecha
 _Materias o detalle relevante (itálica, solo si es relevante para el puesto)_
 **Segundo título** — Institución | Estado
-IMPORTANTE: para la "Tecnicatura en Programación — UTN", SIEMPRE incluí la línea itálica
+IMPORTANTE: para la "Tecnicatura Universitaria en Programación — UTN", SIEMPRE incluí la línea itálica
 "Desarrollo de software aplicado a procesos industriales..." tal cual figura en el perfil —
 nunca la recortes por espacio. Es lo que deja en claro que estudia programación para aplicarla
 a su rubro (Oil & Gas / industria), no para irse del sector — importante para cualquier puesto.

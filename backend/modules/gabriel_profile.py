@@ -23,7 +23,7 @@ Licencia: B1 vigente | Disponibilidad inmediata | Acepta régimen rotativo
   Fluidos, Termodinámica y Máquinas Térmicas, Sistemas Integrados de Gestión, Perforación y
   Terminación de Pozos, Producción, Captación y Tratamiento de Gas, Mantenimiento y Confiabilidad
 
-• Tecnicatura en Programación — UTN | En curso
+• Tecnicatura Universitaria en Programación — UTN | En curso
   Desarrollo de software aplicado a procesos industriales, POO, estructuras de datos, bases de datos
 
 ━━━ EXPERIENCIA LABORAL (de más reciente a más antigua) ━━━

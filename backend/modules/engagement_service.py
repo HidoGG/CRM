@@ -731,6 +731,34 @@ def _resolve_reply_thread_id(reply: dict, job: dict) -> str:
 
 DERIVATION_BACKFILL_KEY = "derivations_backfill_v1"  # system_settings: ya se revisaron las respuestas viejas
 DERIVATION_BACKFILL_DAYS = 180
+# Modo prueba: mientras system_settings.derivations_apply no sea '1', la
+# revisión de respuestas viejas NO escribe en contactos: guarda en
+# system_settings.derivations_backfill_preview la lista de lo que cambiaría.
+DERIVATION_APPLY_KEY = "derivations_apply"
+DERIVATION_PREVIEW_KEY = "derivations_backfill_preview"
+
+
+def derivations_apply_enabled(session) -> bool:
+    row = session.execute(text("SELECT value FROM system_settings WHERE key = :k"),
+                          {"k": DERIVATION_APPLY_KEY}).fetchone()
+    return bool(row) and (row[0] or "").strip() == "1"
+
+
+def _plan_derivation(session, contact_id: int, deriv, already_done: bool) -> dict:
+    """Qué pasaría con esta derivación, sin escribir nada."""
+    plan = {"task_status": "hecha" if already_done else "pendiente",
+            "other_id": None, "other_sends": 0}
+    if deriv.kind == "email" and not already_done:
+        other = session.execute(text("""
+            SELECT c.id,
+                   (SELECT COUNT(*) FROM email_jobs ej
+                    WHERE ej.contact_id = c.id AND ej.status IN ('sent', 'bounced')) AS sends
+            FROM contacts c WHERE lower(c.email) = :e AND c.id <> :cid
+            ORDER BY sends DESC LIMIT 1
+        """), {"e": deriv.target.lower(), "cid": contact_id}).fetchone()
+        if other and int(other[1] or 0) > 0:
+            plan.update(task_status="ya_contactada", other_id=other[0], other_sends=int(other[1]))
+    return plan
 
 
 def _message_body(service, msg_id: str) -> str:
@@ -762,34 +790,26 @@ def _store_derivation(job: dict, deriv, reply_thread_id: str | None, *,
     """
     at = replied_at or now_utc()
     target = deriv.target
-    task_status = "hecha" if already_done else "pendiente"
     note = None
     with get_session() as session:
-        if deriv.kind == "email" and not already_done:
-            other = session.execute(text("""
-                SELECT c.id,
-                       (SELECT COUNT(*) FROM email_jobs ej
-                        WHERE ej.contact_id = c.id AND ej.status IN ('sent', 'bounced')) AS sends
-                FROM contacts c WHERE lower(c.email) = :e AND c.id <> :cid
-                ORDER BY sends DESC LIMIT 1
-            """), {"e": target.lower(), "cid": job["contact_id"]}).fetchone()
-            if other and int(other[1] or 0) > 0:
-                n = int(other[1])
-                task_status = "ya_contactada"
-                note = (f"Derivó a {target}, que ya había recibido {n} mail(s): "
-                        "ya contactada, no insistir.")
-                session.execute(text("""
-                    UPDATE contacts
-                    SET notes = concat_ws(E'\n', NULLIF(notes, ''), :note),
-                        next_action = CASE WHEN next_action IN ('enviar', 'seguir')
-                                           THEN 'revisar_manual' ELSE next_action END,
-                        updated_at = :now
-                    WHERE id = :id
-                """), {"note": f"Ya contactada ({n} mails): no insistir.", "now": now_utc(), "id": other[0]})
-                session.execute(text("""
-                    UPDATE email_jobs SET status = 'cancelled', error_message = 'Ya contactada: no insistir'
-                    WHERE contact_id = :id AND status = 'pending'
-                """), {"id": other[0]})
+        plan = _plan_derivation(session, job["contact_id"], deriv, already_done)
+        task_status = plan["task_status"]
+        if task_status == "ya_contactada":
+            other_id, n = plan["other_id"], plan["other_sends"]
+            note = (f"Derivó a {target}, que ya había recibido {n} mail(s): "
+                    "ya contactada, no insistir.")
+            session.execute(text("""
+                UPDATE contacts
+                SET notes = concat_ws(E'\n', NULLIF(notes, ''), :note),
+                    next_action = CASE WHEN next_action IN ('enviar', 'seguir')
+                                       THEN 'revisar_manual' ELSE next_action END,
+                    updated_at = :now
+                WHERE id = :id
+            """), {"note": f"Ya contactada ({n} mails): no insistir.", "now": now_utc(), "id": other_id})
+            session.execute(text("""
+                UPDATE email_jobs SET status = 'cancelled', error_message = 'Ya contactada: no insistir'
+                WHERE contact_id = :id AND status = 'pending'
+            """), {"id": other_id})
 
         if deriv.kind == "portal":
             st, na = "portal", "portal"
@@ -855,6 +875,7 @@ def backfill_derivations(service, my_email: str) -> int:
         if session.execute(text("SELECT 1 FROM system_settings WHERE key = :k"),
                            {"k": DERIVATION_BACKFILL_KEY}).fetchone():
             return 0
+        apply = derivations_apply_enabled(session)
         rows = session.execute(text("""
             SELECT DISTINCT ON (c.id) ej.id, ej.contact_id, ej.thread_id, c.email, c.replied_at
             FROM contacts c JOIN email_jobs ej ON ej.contact_id = c.id
@@ -864,6 +885,7 @@ def backfill_derivations(service, my_email: str) -> int:
             ORDER BY c.id, ej.replied_at DESC
         """), {"since": now_utc() - timedelta(days=DERIVATION_BACKFILL_DAYS)}).fetchall()
     found = 0
+    preview: list[dict] = []
     for r in rows:
         job = {"id": r[0], "contact_id": r[1], "thread_id": r[2], "email": r[3]}
         try:
@@ -892,9 +914,28 @@ def backfill_derivations(service, my_email: str) -> int:
             continue
         deriv = detect_derivation(reply_body, sender_email=reply_from,
                                   contact_email=job["email"], own_email=my_email)
-        if deriv:
+        if deriv and not apply:
+            with get_session() as session:
+                plan = _plan_derivation(session, job["contact_id"], deriv, done)
+            preview.append({"contact_id": job["contact_id"], "email": job["email"],
+                            "replied_at": r[4].isoformat() if r[4] else None,
+                            "kind": deriv.kind, "target": deriv.target,
+                            "task_status": plan["task_status"],
+                            "other_contact_id": plan["other_id"], "other_sends": plan["other_sends"]})
+            found += 1
+        elif deriv:
             _store_derivation(job, deriv, None, replied_at=r[4], already_done=done, update_status=False)
             found += 1
+    if not apply:
+        with get_session() as session:
+            session.execute(text("""
+                INSERT INTO system_settings (key, value) VALUES (:k, :v)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """), {"k": DERIVATION_PREVIEW_KEY,
+                   "v": json.dumps({"at": now_utc().isoformat(), "revisadas": len(rows),
+                                    "items": preview}, ensure_ascii=False)})
+        print(f"[engagement] Backfill derivaciones (MODO PRUEBA): {found} de {len(rows)} — no se escribió nada")
+        return 0
     with get_session() as session:
         session.execute(text("""
             INSERT INTO system_settings (key, value) VALUES (:k, :v)

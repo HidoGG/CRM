@@ -2821,8 +2821,18 @@ def review_contacts_of_blocked_companies() -> int:
             GROUP BY me.id
         """), params).fetchall()
         replied = [(cid, n) for cid, n in replied if cid not in done]
-        for cid, n in replied:
-            _mark_needs_review(s, cid, _company_replied_why({"company_replies": n}))
+        from modules.engagement_service import derivations_apply_enabled
+        if derivations_apply_enabled(s):
+            for cid, n in replied:
+                _mark_needs_review(s, cid, _company_replied_why({"company_replies": n}))
+        else:
+            # Modo prueba (regla nueva): solo se guarda la lista de quién pasaría a Revisar.
+            s.execute(text("""
+                INSERT INTO system_settings (key, value) VALUES ('company_reply_preview', :v)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """), {"v": json.dumps({"at": now_utc().isoformat(),
+                                    "contact_ids": [cid for cid, _ in replied]})})
+            replied = []
     if bounced or replied:
         print(f"[email_jobs] A Revisar: {len(bounced)} por empresa que rebotó, "
               f"{len(replied)} por empresa que ya respondió")

@@ -134,6 +134,24 @@ def test_respuestas_en_gmail_no_frenan_a_otros_de_gmail():
     assert evaluate_send(c, JOB, {**NO_STATS, "company_replies": 3}, R, NOW).ok
 
 
+def test_empresa_con_2_mails_en_30_dias_espera():
+    oldest = NOW - timedelta(days=10)
+    stats = {**NO_STATS, "company_sends_window": 2, "company_window_oldest": oldest}
+    v = evaluate_send(OK_CONTACT, JOB, stats, R, NOW)
+    assert not v.ok and v.reason == "empresa_30_dias" and v.retry_after == oldest + timedelta(days=30)
+
+
+def test_empresa_con_1_mail_en_30_dias_puede_recibir_otro():
+    stats = {**NO_STATS, "company_sends_window": 1, "company_window_oldest": NOW - timedelta(days=3)}
+    assert evaluate_send(OK_CONTACT, JOB, stats, R, NOW).ok
+
+
+def test_limite_por_empresa_no_aplica_a_gmail():
+    c = {**OK_CONTACT, "email": "pepe@gmail.com"}
+    stats = {**NO_STATS, "company_sends_window": 9, "company_window_oldest": NOW}
+    assert evaluate_send(c, JOB, stats, R, NOW).ok
+
+
 def test_limite_diario_automatico_8_a_17_cada_20_min_es_27():
     r = rules_from_schedule({"start_hour_art": 8, "end_hour_art": 17, "interval_minutes": 20})
     assert r.daily_limit == 27
