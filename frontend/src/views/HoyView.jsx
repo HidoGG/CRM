@@ -500,24 +500,38 @@ function JobFollowUps() {
 
 /** Empresas que contestaron "postulate en el portal" o "mandá el CV a otra
  *  casilla". No son respuestas reales: son tareas. Solo aparece si hay alguna. */
+// Mismo destino = una sola tarea (p. ej. CIAR y Trace Group mandan al mismo portal).
+function derivationKey(target) {
+  return (target || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/+$/, '');
+}
+
 function DerivationTasks({ contacts, onRefresh }) {
   const [busyKey, setBusyKey] = useState(null);
   const [error, setError] = useState('');
-  const pending = contacts
-    .filter(c => c.derivation_status === 'pendiente')
-    .sort((a, b) => new Date(b.derivation_at || 0) - new Date(a.derivation_at || 0));
-  if (pending.length === 0) return null;
+  const groups = useMemo(() => {
+    const byTarget = new Map();
+    contacts
+      .filter(c => c.derivation_status === 'pendiente')
+      .sort((a, b) => new Date(b.derivation_at || 0) - new Date(a.derivation_at || 0))
+      .forEach(c => {
+        const k = `${c.derivation_kind}|${derivationKey(c.derivation_target)}`;
+        if (!byTarget.has(k)) byTarget.set(k, []);
+        byTarget.get(k).push(c);
+      });
+    return [...byTarget.entries()].map(([key, items]) => ({ key, items, first: items[0] }));
+  }, [contacts]);
+  if (groups.length === 0) return null;
 
-  async function act(contact, action) {
+  async function act(group, action) {
+    const { first, items } = group;
     if (action === 'usar_mail' && !window.confirm(
-      `Se va a escribir a ${contact.derivation_target} en lugar de ${contact.email}. `
+      `Se va a escribir a ${first.derivation_target} en lugar de ${first.email}. `
       + 'El contacto vuelve a la cola desde cero (cuando los envíos estén activos).',
     )) return;
-    const key = `${contact.id}-${action}`;
-    setBusyKey(key);
+    setBusyKey(`${group.key}-${action}`);
     setError('');
     try {
-      await derivationAction(contact.id, action);
+      for (const c of items) await derivationAction(c.id, action);
       await onRefresh?.('contacts');
       if (action === 'usar_mail') await onRefresh?.('jobs');
     } catch (e) {
@@ -530,26 +544,29 @@ function DerivationTasks({ contacts, onRefresh }) {
   return (
     <DetailPanel
       title="Te derivaron: tareas pendientes"
-      count={pending.length}
+      count={groups.length}
       emptyMsg=""
       countColor="var(--accent)"
       countBg="var(--accent-subtle)"
     >
       {error && <div role="alert" style={{ color: 'var(--red-text)', fontSize: '0.8rem' }}>{error}</div>}
-      {pending.map(c => {
+      {groups.map(group => {
+        const { first: c, items } = group;
         const isPortal = c.derivation_kind === 'portal';
         const safeUrl = isPortal && /^https?:\/\//i.test(c.derivation_target || '') ? c.derivation_target : null;
+        const companies = [...new Set(items.map(x => x.company || x.name || x.email))].join(' / ');
+        const busy = (action) => busyKey === `${group.key}-${action}`;
         return (
           <ContactRow
-            key={c.id}
+            key={group.key}
             icon={<IconReply />}
             iconColor="var(--accent)"
             iconBg="var(--accent-subtle)"
-            name={c.company || c.name || c.email}
+            name={companies}
             company={isPortal
               ? `Postularse en ${(c.derivation_target || '').replace(/^https?:\/\//i, '')}`
               : `Te pidieron escribir a ${c.derivation_target}`}
-            detail={`Respondió ${c.email}`}
+            detail={`Respondió ${items.map(x => x.email).join(', ')}`}
             date={fmtDate(c.derivation_at)}
             badge={isPortal ? 'Portal' : 'Otra casilla'}
             badgeBg="var(--accent-subtle)"
@@ -565,27 +582,27 @@ function DerivationTasks({ contacts, onRefresh }) {
                 Abrir portal
               </a>
             )}
-            {!isPortal && (
+            {!isPortal && items.length === 1 && (
               <ActionButton
                 label="Usar este mail"
-                loading={busyKey === `${c.id}-usar_mail`}
+                loading={busy('usar_mail')}
                 variant="neutral"
-                onClick={() => act(c, 'usar_mail')}
+                onClick={() => act(group, 'usar_mail')}
                 title="El contacto pasa a esa dirección y vuelve a la cola desde cero."
               />
             )}
             <ActionButton
               label={isPortal ? 'Ya me postulé' : 'Ya le escribí'}
-              loading={busyKey === `${c.id}-hecha`}
+              loading={busy('hecha')}
               variant="neutral"
-              onClick={() => act(c, 'hecha')}
+              onClick={() => act(group, 'hecha')}
               title="Marca la tarea como hecha y la saca de esta lista."
             />
             <ActionButton
               label="Descartar"
-              loading={busyKey === `${c.id}-descartada`}
+              loading={busy('descartada')}
               variant="neutral"
-              onClick={() => act(c, 'descartada')}
+              onClick={() => act(group, 'descartada')}
               title="No te interesa: saca la tarea de la lista."
             />
           </ContactRow>

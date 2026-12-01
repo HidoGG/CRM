@@ -729,19 +729,53 @@ def _resolve_reply_thread_id(reply: dict, job: dict) -> str:
 # ── Derivaciones: "postulate en el portal" / "mandá el CV a otra casilla" ──────
 # Detección con reglas fijas (modules/reply_derivation.py), sin IA.
 
-DERIVATION_BACKFILL_KEY = "derivations_backfill_v1"  # system_settings: ya se revisaron las respuestas viejas
+# v1 (solo el último hilo con respuesta) se revisó y aplicó a mano el 2026-12-01.
+# v2 revisa TODOS los hilos de cada contacto que respondió (caso Secco: la
+# derivación estaba en un hilo anterior de la cola vieja).
+DERIVATION_BACKFILL_KEY = "derivations_backfill_v2"  # system_settings: ya se revisaron las respuestas viejas
 DERIVATION_BACKFILL_DAYS = 180
-# Modo prueba: mientras system_settings.derivations_apply no sea '1', la
-# revisión de respuestas viejas NO escribe en contactos: guarda en
-# system_settings.derivations_backfill_preview la lista de lo que cambiaría.
-DERIVATION_APPLY_KEY = "derivations_apply"
+DERIVATION_BACKFILL_MAX_THREADS = 20  # por contacto, los más recientes
+# Modo prueba de la revisión de respuestas viejas: mientras
+# system_settings.derivations_backfill_v2_apply no sea '1', NO escribe en
+# contactos: guarda en derivations_backfill_preview la lista de lo que cambiaría.
+DERIVATION_BACKFILL_APPLY_KEY = "derivations_backfill_v2_apply"
 DERIVATION_PREVIEW_KEY = "derivations_backfill_preview"
+# Regla "la empresa ya respondió" en el barrido de la cola: activa con '1'.
+DERIVATION_APPLY_KEY = "derivations_apply"
+
+
+def _setting_is_on(session, key: str) -> bool:
+    row = session.execute(text("SELECT value FROM system_settings WHERE key = :k"),
+                          {"k": key}).fetchone()
+    return bool(row) and (row[0] or "").strip() == "1"
 
 
 def derivations_apply_enabled(session) -> bool:
-    row = session.execute(text("SELECT value FROM system_settings WHERE key = :k"),
-                          {"k": DERIVATION_APPLY_KEY}).fetchone()
-    return bool(row) and (row[0] or "").strip() == "1"
+    """¿Está activa la regla 'la empresa ya respondió' en el barrido de la cola?"""
+    return _setting_is_on(session, DERIVATION_APPLY_KEY)
+
+
+def _first_reply_in_thread(thread: dict, my_email: str) -> tuple[str, str, bool] | None:
+    """(cuerpo, remitente, ya_contestó_Gabriel_después) de la primera
+    respuesta de la empresa en el hilo, o None si no hay respuesta."""
+    reply_seen = False
+    body, sender, done = "", "", False
+    for msg in thread.get("messages", []):
+        hmap = {h.get("name", "").lower(): h.get("value", "")
+                for h in msg.get("payload", {}).get("headers", [])}
+        from_val = hmap.get("from", "").lower()
+        mine = bool(my_email) and my_email in from_val
+        if reply_seen and mine:
+            done = True
+            break
+        if reply_seen or mine or _is_bounce_sender(from_val, hmap.get("subject", "")):
+            continue
+        parts = _find_mime_parts(msg.get("payload", {}), "text/plain")
+        body = (" ".join(_decode_part_data(p.get("body", {}).get("data", "")) for p in parts)
+                or msg.get("snippet", ""))
+        sender = _sender_address(from_val)
+        reply_seen = True
+    return (body, sender, done) if reply_seen else None
 
 
 def _plan_derivation(session, contact_id: int, deriv, already_done: bool) -> dict:
@@ -867,83 +901,86 @@ def _review_company_after_reply() -> None:
 
 def backfill_derivations(service, my_email: str) -> int:
     """Una sola vez: revisa las respuestas ya registradas (reales y automáticas
-    de los últimos DERIVATION_BACKFILL_DAYS días) buscando derivaciones. Antes
-    de existir el detector, "postulate en el portal" contaba como respuesta real."""
+    de los últimos DERIVATION_BACKFILL_DAYS días) buscando derivaciones, en
+    TODOS los hilos de cada contacto (hasta DERIVATION_BACKFILL_MAX_THREADS,
+    del más nuevo al más viejo; gana la primera derivación encontrada).
+    En modo prueba solo deja la lista en DERIVATION_PREVIEW_KEY."""
     from modules.reply_derivation import detect_derivation
 
     with get_session() as session:
         if session.execute(text("SELECT 1 FROM system_settings WHERE key = :k"),
                            {"k": DERIVATION_BACKFILL_KEY}).fetchone():
             return 0
-        apply = derivations_apply_enabled(session)
-        rows = session.execute(text("""
-            SELECT DISTINCT ON (c.id) ej.id, ej.contact_id, ej.thread_id, c.email, c.replied_at
-            FROM contacts c JOIN email_jobs ej ON ej.contact_id = c.id
+        apply = _setting_is_on(session, DERIVATION_BACKFILL_APPLY_KEY)
+        contacts = session.execute(text("""
+            SELECT c.id, c.email, c.replied_at FROM contacts c
             WHERE c.reply_kind IN ('real', 'auto') AND c.derivation_kind IS NULL
               AND c.replied_at >= :since
-              AND ej.replied_at IS NOT NULL AND ej.thread_id IS NOT NULL AND ej.thread_id <> ''
-            ORDER BY c.id, ej.replied_at DESC
+            ORDER BY c.id
         """), {"since": now_utc() - timedelta(days=DERIVATION_BACKFILL_DAYS)}).fetchall()
+        threads_by_contact: dict[int, list[tuple[int, str]]] = {}
+        for cid, _, _ in contacts:
+            threads_by_contact[cid] = [(r[0], r[1]) for r in session.execute(text("""
+                SELECT id, thread_id FROM (
+                    SELECT DISTINCT ON (thread_id) id, thread_id, sent_at FROM email_jobs
+                    WHERE contact_id = :cid AND status IN ('sent', 'bounced')
+                      AND thread_id IS NOT NULL AND thread_id <> ''
+                    ORDER BY thread_id, sent_at DESC NULLS LAST
+                ) t ORDER BY sent_at DESC NULLS LAST
+            """), {"cid": cid}).fetchall()][:DERIVATION_BACKFILL_MAX_THREADS]
+
     found = 0
+    threads_read = 0
     preview: list[dict] = []
-    for r in rows:
-        job = {"id": r[0], "contact_id": r[1], "thread_id": r[2], "email": r[3]}
-        try:
-            thread = service.users().threads().get(userId="me", id=job["thread_id"], format="full").execute()
-        except Exception as exc:
-            print(f"[engagement] Backfill derivaciones: no se pudo leer {job['thread_id']}: {exc}")
-            continue
-        reply_seen = False
-        reply_body, reply_from, done = "", "", False
-        for msg in thread.get("messages", []):
-            hmap = {h.get("name", "").lower(): h.get("value", "")
-                    for h in msg.get("payload", {}).get("headers", [])}
-            from_val = hmap.get("from", "").lower()
-            mine = bool(my_email) and my_email in from_val
-            if reply_seen and mine:
-                done = True  # Gabriel contestó después de la derivación
-                break
-            if reply_seen or mine or _is_bounce_sender(from_val, hmap.get("subject", "")):
+    for cid, email, replied_at in contacts:
+        for job_id, thread_id in threads_by_contact.get(cid, []):
+            try:
+                thread = service.users().threads().get(userId="me", id=thread_id, format="full").execute()
+            except Exception as exc:
+                print(f"[engagement] Backfill derivaciones: no se pudo leer {thread_id}: {exc}")
                 continue
-            parts = _find_mime_parts(msg.get("payload", {}), "text/plain")
-            reply_body = (" ".join(_decode_part_data(p.get("body", {}).get("data", "")) for p in parts)
-                          or msg.get("snippet", ""))
-            reply_from = _sender_address(from_val)
-            reply_seen = True
-        if not reply_seen:
-            continue
-        deriv = detect_derivation(reply_body, sender_email=reply_from,
-                                  contact_email=job["email"], own_email=my_email)
-        if deriv and not apply:
-            with get_session() as session:
-                plan = _plan_derivation(session, job["contact_id"], deriv, done)
-            preview.append({"contact_id": job["contact_id"], "email": job["email"],
-                            "replied_at": r[4].isoformat() if r[4] else None,
-                            "kind": deriv.kind, "target": deriv.target,
-                            "task_status": plan["task_status"],
-                            "other_contact_id": plan["other_id"], "other_sends": plan["other_sends"]})
+            threads_read += 1
+            reply = _first_reply_in_thread(thread, my_email)
+            if reply is None:
+                continue
+            body, sender, done = reply
+            deriv = detect_derivation(body, sender_email=sender, contact_email=email, own_email=my_email)
+            if not deriv:
+                continue
+            job = {"id": job_id, "contact_id": cid, "thread_id": thread_id, "email": email}
+            if apply:
+                _store_derivation(job, deriv, None, replied_at=replied_at, already_done=done,
+                                  update_status=False)
+            else:
+                with get_session() as session:
+                    plan = _plan_derivation(session, cid, deriv, done)
+                preview.append({"contact_id": cid, "email": email, "thread_id": thread_id,
+                                "replied_at": replied_at.isoformat() if replied_at else None,
+                                "kind": deriv.kind, "target": deriv.target,
+                                "task_status": plan["task_status"],
+                                "other_contact_id": plan["other_id"], "other_sends": plan["other_sends"]})
             found += 1
-        elif deriv:
-            _store_derivation(job, deriv, None, replied_at=r[4], already_done=done, update_status=False)
-            found += 1
-    if not apply:
-        with get_session() as session:
+            break  # una derivación por contacto alcanza
+
+    with get_session() as session:
+        if not apply:
             session.execute(text("""
                 INSERT INTO system_settings (key, value) VALUES (:k, :v)
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
             """), {"k": DERIVATION_PREVIEW_KEY,
-                   "v": json.dumps({"at": now_utc().isoformat(), "revisadas": len(rows),
+                   "v": json.dumps({"at": now_utc().isoformat(), "version": DERIVATION_BACKFILL_KEY,
+                                    "contactos": len(contacts), "hilos": threads_read,
                                     "items": preview}, ensure_ascii=False)})
-        print(f"[engagement] Backfill derivaciones (MODO PRUEBA): {found} de {len(rows)} — no se escribió nada")
-        return 0
-    with get_session() as session:
+            print(f"[engagement] Backfill derivaciones (MODO PRUEBA): {found} en {len(contacts)} "
+                  f"contactos / {threads_read} hilos — no se escribió nada")
+            return 0
         session.execute(text("""
             INSERT INTO system_settings (key, value) VALUES (:k, :v)
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
         """), {"k": DERIVATION_BACKFILL_KEY, "v": json.dumps({"at": now_utc().isoformat(), "found": found})})
     if found:
         _review_company_after_reply()
-    print(f"[engagement] Backfill derivaciones: {found} de {len(rows)} respuestas")
+    print(f"[engagement] Backfill derivaciones: {found} en {len(contacts)} contactos / {threads_read} hilos")
     return found
 
 
