@@ -834,7 +834,7 @@ def _store_derivation(job: dict, deriv, reply_thread_id: str | None, *,
                     "ya contactada, no insistir.")
             session.execute(text("""
                 UPDATE contacts
-                SET notes = concat_ws(E'\n', NULLIF(notes, ''), :note),
+                SET notes = concat_ws(E'\n', NULLIF(notes, ''), CAST(:note AS TEXT)),
                     next_action = CASE WHEN next_action IN ('enviar', 'seguir')
                                        THEN 'revisar_manual' ELSE next_action END,
                     updated_at = :now
