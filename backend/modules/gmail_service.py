@@ -434,9 +434,7 @@ def send_email(
 
     if cv_bytes:
         name = cv_filename or "cv.pdf"
-        part = MIMEApplication(cv_bytes, Name=name)
-        part["Content-Disposition"] = f'attachment; filename="{name}"'
-        msg.attach(part)
+        msg.attach(_cv_attachment(cv_bytes, name))
 
     if sender_email:
         msg["From"] = sender_email
@@ -464,6 +462,16 @@ def send_email(
     return {"id": result.get("id", ""), "thread_id": result.get("threadId", "")}
 
 
+def _cv_attachment(cv_bytes: bytes, name: str) -> MIMEApplication:
+    """Adjunto del CV con el tipo correcto. Sin subtipo, MIMEApplication lo
+    manda como application/octet-stream ("archivo binario"), que algunos
+    filtros de correo miran con desconfianza; un PDF tiene que ir como PDF."""
+    subtype = "pdf" if name.lower().endswith(".pdf") else "octet-stream"
+    part = MIMEApplication(cv_bytes, _subtype=subtype, Name=name)
+    part.add_header("Content-Disposition", "attachment", filename=name)
+    return part
+
+
 def create_draft(
     *,
     subject: str,
@@ -483,9 +491,7 @@ def create_draft(
 
     if cv_bytes:
         name = cv_filename or "cv.pdf"
-        part = MIMEApplication(cv_bytes, Name=name)
-        part["Content-Disposition"] = f'attachment; filename="{name}"'
-        msg.attach(part)
+        msg.attach(_cv_attachment(cv_bytes, name))
 
     msg["Subject"] = subject
     if to:
