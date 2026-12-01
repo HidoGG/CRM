@@ -254,6 +254,10 @@ JOB_OFFER_STATUSES = {"result", "saved", "dismissed"}
 APPLICATION_STATUSES = {"pendiente", "postulado", "en_proceso", "entrevista", "rechazado", "cerrado"}
 
 
+class GmailAlertLabels(BaseModel):
+    label_ids: list[str] = Field(default_factory=list, max_length=50)
+
+
 class JobOfferUpdate(BaseModel):
     status: str | None = None
     application_status: str | None = None

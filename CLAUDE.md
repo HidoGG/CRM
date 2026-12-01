@@ -8,7 +8,7 @@ CRM personal de Gabriel Hidalgo para su búsqueda laboral en Oil & Gas / industr
 
 - **Backend**: FastAPI + uvicorn + SQLModel + psycopg3 + APScheduler. Carpeta `backend/`.
 - **Frontend**: React + Vite + TanStack Query. Carpeta `frontend/`.
-- **DB**: Supabase PostgreSQL vía pgBouncer puerto **6543 (transaction mode)**. Migraciones con Alembic (`backend/migrations/versions/`, cadena lineal, última: `0016_import_validation.py`).
+- **DB**: Supabase PostgreSQL vía pgBouncer puerto **6543 (transaction mode)**. Migraciones con Alembic (`backend/migrations/versions/`, cadena lineal, última: `0017_gmail_alerts.py`).
 - **Env vars** en `backend/.env`: `DATABASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `PORT`. dotenv se carga al tope de `server.py`.
 - Correr local: backend `python server.py` dentro de `backend/` (venv activo); frontend `npm run dev` dentro de `frontend/` (puerto 5173).
 
@@ -23,7 +23,7 @@ CRM personal de Gabriel Hidalgo para su búsqueda laboral en Oil & Gas / industr
 
 Otras advertencias operativas:
 - Render tiene **filesystem efímero**, pero los CVs NO dependen de él: están en **Supabase Storage** (`modules/supabase_storage.py`, claves `SUPABASE_URL` / `SUPABASE_SERVICE_KEY`) y sobreviven a los redeploys.
-- **Probar en local**: `backend/.env` apunta a la base y al Storage de PRODUCCIÓN. Con `DISABLE_SCHEDULER=1` el backend local no arranca las tareas automáticas (no manda mails), pero las migraciones igual corren contra la base a la que apunte `DATABASE_URL`, y subir/borrar CVs toca el Storage real. Para probar migraciones, usar una base de copia (y sus propias claves de Storage).
+- **Probar en local**: `backend/.env` apunta a la base y al Storage de PRODUCCIÓN. Con `DISABLE_SCHEDULER=1` el backend local no arranca las tareas automáticas (no manda mails), pero las migraciones igual corren contra la base a la que apunte `DATABASE_URL`, y subir/borrar CVs toca el Storage real. Para probar migraciones, usar una base de copia (y sus propias claves de Storage). **Nunca usar `gmail_service` desde local** (`_build_service`, `auth_check`…): sin el `CRM_API_KEY` de producción el permiso no se descifra (desde nov-2026 ya no se borra, pero igual no anda). Para ver mails de ejemplo, usar el conector de Gmail de Claude.
 - Nunca romper la cadena de migraciones Alembic (una sola head; los deploys fallan con exit status 3 si hay heads múltiples).
 - Si una ruta FastAPI usa `UploadFile` o `Form`, `python-multipart` debe estar en `requirements.txt`.
 - Seguridad ya implementada: middleware de API key, CORS restringido a Vercel.
@@ -38,6 +38,7 @@ Otras advertencias operativas:
 - **Ciclo de envío**: un ciclo = una pasada completa por todos los contactos con `next_action='enviar'`. `contacts.last_sent_at` marca el envío; `app_settings.cycle_started_at` marca el inicio del ciclo; `_check_and_advance_cycle()` arranca ciclo nuevo cuando no queda nadie sin enviar. Endpoint `GET /cycle`. En el frontend, el filtro "Enviados" de Operaciones usa `last_sent_at >= cycle_started_at`.
 - **Navegación** (Sidebar): Hoy · Operaciones (Bandeja/Pipeline/Agenda) · **Búsquedas** (Resultados / Mis postulaciones) · Contactos · Importaciones · **Configuración** (antes "Envíos"; sub-pestaña "Conexión y CVs") · Asistente IA.
 - **Búsquedas** (`backend/modules/job_search.py`, tabla `job_offers`, vista `BusquedasView.jsx`): botón "Buscar" → 3 búsquedas cortas en paralelo con Gemini + Google Search (SDK nuevo `google-genai`; el Asistente sigue con el viejo `google-generativeai`, que no soporta Google Search) → otra llamada sin buscador evalúa A–F con `GABRIEL_PROFILE`. Solo Neuquén / Río Negro; solo se muestran A/B/C. Si Gemini no usó Google (grounding vacío) NO se guarda nada (evita ofertas inventadas). `url_verified` = el link figura entre las fuentes reales de Google; Bumeran/Computrabajo/ZonaJobs responden 200 aunque el aviso no exista, así que un 200 no confirma. Deduplicación por `url_key` y `dedupe_key` (1ra palabra de la empresa + puesto sin acentos). Seguimiento: postulado/en_proceso con 7+ días sin contacto → aviso en Hoy y contador en el menú. Tarda ~1,5–2 min.
+- **Búsquedas desde alertas de Gmail** (`backend/modules/gmail_alerts.py`, endpoints `/gmail-alerts`): en paralelo con internet, "Buscar" lee SOLO las etiquetas elegidas que empiezan con `Búsqueda laboral/Alertas` y, dentro de ellas, solo mails de portales conocidos (`PORTALS`: búsqueda de Gmail por remitente/asunto). Un parser por portal (Bumeran, Halliburton, SLB, Baker Hughes, Computrabajo, Indeed) — **nada de un mail va a una IA** (regla de Uso Limitado + `/privacidad`): sin nota A–F, `keyword_score` por palabras clave, `ai_evaluated=false`, `origin='gmail'`; sin botón "Analizar en Asistente" (`canUseAssistant`) y fuera de la lista de "ofertas conocidas" que va a Gemini. Si internet y Gmail encuentran la misma oferta → una tarjeta `origin='both'` con los datos de internet. El servidor NO abre links de los mails. No se guarda el cuerpo; `gmail_alert_messages` guarda solo IDs procesados. 1ra vez 15 días, después desde la última lectura completa; tope 30 mails por búsqueda.
 
 ## Archivos clave
 
