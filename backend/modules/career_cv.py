@@ -72,8 +72,8 @@ relleno ("se encuentra preparado para", "cuenta con sólida formación") y PROHI
 persona con nombre propio.
   MAL: "Gabriel Hidalgo es un técnico especializado en sistemas hidráulicos... Busca incorporarse
   como Operador Especialista en Kompass." (tercera persona + implica que el cargo ya es suyo)
-  BIEN: "Técnico especializado en sistemas hidráulicos de alta presión y operaciones de pozo, con
-  certificaciones en Control de Pozos y Coiled Tubing. Orientado a roles de flowback y pruebas de
+  BIEN: "Técnico Superior en Petróleo y Gas con experiencia en intervención de pozos (Pulling), con
+  certificaciones en Control de Pozos y H2S Alive. Orientado a roles de flowback y pruebas de
   producción en la cuenca neuquina."
 
 [EXPERIENCIA]
@@ -127,7 +127,7 @@ Además, siempre:
 2. No copies frases textuales del aviso como si fueran logros de Gabriel: adaptá SU experiencia
    real al vocabulario del puesto, sin afirmar que hizo algo que no hizo.
 3. Si el AVISO o el ANÁLISIS DEL ASESOR señalan una certificación concreta de Gabriel como relevante (ej.
-   "Coiled Tubing"), esa certificación tiene que aparecer en [CERTIFICACIONES] — no se puede
+   "Well Control"), esa certificación tiene que aparecer en [CERTIFICACIONES] — no se puede
    omitir si es real y fue señalada como relevante.
 
 ━━━ REGLAS DE FORMATO Y ESTRUCTURA ━━━
