@@ -244,3 +244,37 @@ export async function updateJobOffer(offerId, patch) {
   }
   return res.json();
 }
+
+// ── Derivaciones ("postulate en el portal" / "mandá el CV a otra casilla") ────
+
+async function _sendJson(path, method, body) {
+  const res = await apiFetch(`${API_BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Error ${res.status}`);
+  }
+  return res.json();
+}
+
+/** action: 'hecha' | 'descartada' | 'usar_mail' */
+export async function derivationAction(contactId, action) {
+  return _sendJson(`/contacts/${contactId}/derivation`, 'POST', { action });
+}
+
+// ── Empresas con varios dominios ─────────────────────────────────────────────
+
+export async function fetchCompanyDomains() {
+  return getJson('/company-domains');
+}
+
+export async function addCompanyDomain(domain, companyName) {
+  return _sendJson('/company-domains', 'POST', { domain, company_name: companyName });
+}
+
+export async function deleteCompanyDomain(domain) {
+  return _sendJson(`/company-domains/${encodeURIComponent(domain)}`, 'DELETE');
+}

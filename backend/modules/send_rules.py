@@ -12,6 +12,19 @@ Reglas (configurables en el cronograma por defecto):
   otro mail de contacto, va a revisión manual.
 - Nunca a rebotados, pausados (sacar) ni portales.
 - Como mucho 1 mail por día a cada empresa (dominio no público).
+- Empresa que ya rebotó: si otra casilla de la misma empresa rebotó de forma
+  permanente (no existe, acceso denegado, etc.), una casilla NUEVA de esa
+  empresa no recibe nada y va a Revisar. Pasó con Weatherford: rebotaron 7
+  casillas personales en junio y en noviembre igual se le escribió a una
+  octava. Excepciones: la casilla ya recibió un mail sin rebotar (está
+  probado que existe) o el usuario la reactivó a mano después del rebote.
+- Empresa que ya respondió: si otra casilla de la empresa respondió de verdad
+  o derivó (portal / otra casilla), las demás no reciben nada y van a Revisar
+  (caso TETRA: contestaron desde una casilla y se siguió escribiendo a otra).
+- Como mucho COMPANY_MAX_SENDS mails por empresa cada COMPANY_WINDOW_DAYS días,
+  aunque vayan a casillas distintas (el recordatorio de una casilla a los 30
+  días no choca con su propio primer mail: ese ya quedó fuera de la ventana).
+- "Empresa" = dominio, o el grupo de dominios de company_domains.
 
 Convención de días: la de Python, dt.weekday() → 0 = lunes … 6 = domingo.
 """
@@ -31,6 +44,15 @@ PUBLIC_DOMAINS = frozenset({
 SENDABLE_ACTIONS = frozenset({"enviar", "seguir"})
 BLOCKED_STATUSES = frozenset({"sacar", "portal"})
 AUTOREPLY_PAUSE_DAYS = 14
+COMPANY_MAX_SENDS = 2        # mails por empresa (todas sus casillas) …
+COMPANY_WINDOW_DAYS = 30     # … en esta cantidad de días
+# Motivos de rebote que dicen "esta empresa no recibe mails de afuera / esta
+# casilla no existe". Los temporales (casilla llena, servidor caído) y el CV
+# demasiado pesado no cuentan: no dicen nada sobre las otras casillas.
+DOMAIN_BLOCKING_BOUNCES = (
+    "usuario_inexistente", "direccion_invalida", "dominio_invalido",
+    "rechazado_politica", "casilla_desactivada", "rebote_email",
+)
 DEFAULT_WEEKDAYS = frozenset({0, 1, 2, 3, 4, 5})  # lunes a sábado
 
 
@@ -49,7 +71,8 @@ class SendRules:
 class Verdict:
     ok: bool
     # respondio | mail_alternativo | rebote | fuera_de_cola | limite | espera
-    # | fuera_de_oficina | dominio_hoy
+    # | fuera_de_oficina | dominio_hoy | empresa_rebota | empresa_respondio
+    # | empresa_30_dias
     reason: str = ""
     # Con valor: reprogramar el envío para esa fecha. Sin valor: cancelarlo.
     retry_after: datetime | None = None
@@ -73,7 +96,11 @@ def evaluate_send(contact: dict, job: dict, stats: dict, rules: SendRules,
              alternative_email, email
     job:     created_at
     stats:   sends (envíos reales desde el último reinicio), last_sent_at,
-             domain_sent_today
+             domain_sent_today, domain_bounces (otras casillas de la empresa
+             que rebotaron de forma permanente después del último reinicio),
+             company_replies (otras casillas que respondieron o derivaron),
+             company_sends_window / company_window_oldest (mails que salieron a
+             la empresa en los últimos COMPANY_WINDOW_DAYS días y el más viejo)
     """
     replied_at = contact.get("replied_at")
     created_at = job.get("created_at")
@@ -95,6 +122,13 @@ def evaluate_send(contact: dict, job: dict, stats: dict, rules: SendRules,
     if stats["sends"] >= rules.max_sends:
         return Verdict(False, "limite")
 
+    domain = email_domain(contact.get("email"))
+    is_company = bool(domain) and domain not in PUBLIC_DOMAINS
+    if is_company and stats.get("domain_bounces") and not stats["sends"]:
+        return Verdict(False, "empresa_rebota")
+    if is_company and stats.get("company_replies"):
+        return Verdict(False, "empresa_respondio")
+
     last = stats.get("last_sent_at")
     if last is not None:
         earliest = last + timedelta(days=rules.min_days_between)
@@ -106,8 +140,12 @@ def evaluate_send(contact: dict, job: dict, stats: dict, rules: SendRules,
         if now < resume:
             return Verdict(False, "fuera_de_oficina", retry_after=resume)
 
-    domain = email_domain(contact.get("email"))
-    if domain and domain not in PUBLIC_DOMAINS and stats.get("domain_sent_today"):
+    company_sends = int(stats.get("company_sends_window") or 0)
+    if is_company and company_sends >= COMPANY_MAX_SENDS:
+        oldest = stats.get("company_window_oldest")
+        retry = (oldest + timedelta(days=COMPANY_WINDOW_DAYS)) if oldest else now + timedelta(days=1)
+        return Verdict(False, "empresa_30_dias", retry_after=max(retry, now + timedelta(minutes=1)))
+    if is_company and stats.get("domain_sent_today"):
         return Verdict(False, "dominio_hoy", retry_after=now + timedelta(days=1))
     return Verdict(True)
 
@@ -170,10 +208,34 @@ def set_cached_rules(rules: SendRules | None) -> None:
     _cache["ts"] = time.monotonic() if rules is not None else 0.0
 
 
+# ── Empresa = dominio, salvo que esté agrupado en company_domains ─────────────
+# (tetratec.com + onetetra.com = TETRA). Las reglas "por empresa" usan la clave
+# de empresa, no el dominio suelto.
+
+def company_key_sql(email_col: str) -> str:
+    """Expresión SQL con la clave de empresa del mail de `email_col`."""
+    dom = f"lower(split_part({email_col}, '@', 2))"
+    return (f"COALESCE((SELECT cd.company_key FROM company_domains cd "
+            f"WHERE cd.domain = {dom}), {dom})")
+
+
+def company_key(session, domain: str) -> str:
+    row = session.execute(text(
+        "SELECT company_key FROM company_domains WHERE domain = :d"
+    ), {"d": domain}).fetchone()
+    return row[0] if row else domain
+
+
+# Respuestas que frenan a las otras casillas de la misma empresa: una persona
+# contestó o nos mandaron a un portal / a otra casilla.
+COMPANY_BLOCKING_REPLIES = ("real", "derivacion")
+
+
 def contact_stats(session, contact_id: int, email: str | None,
                   today_start_utc: datetime) -> dict:
     """Envíos REALES (status='sent'; los rebotados no cuentan) desde el último
-    reinicio del contador, y si hoy ya salió un mail a la misma empresa."""
+    reinicio del contador, y qué pasó con las OTRAS casillas de la empresa:
+    si hoy ya salió un mail, cuántas rebotaron y cuántas respondieron."""
     row = session.execute(text("""
         SELECT COUNT(*), MAX(ej.sent_at)
         FROM email_jobs ej JOIN contacts c ON c.id = ej.contact_id
@@ -182,11 +244,60 @@ def contact_stats(session, contact_id: int, email: str | None,
     """), {"cid": contact_id}).fetchone()
     domain = email_domain(email)
     domain_today = False
+    domain_bounces = 0
+    company_replies = 0
+    company_sends_window, company_window_oldest = 0, None
     if domain and domain not in PUBLIC_DOMAINS:
-        domain_today = session.execute(text("""
+        key = company_key(session, domain)
+        domain_today = session.execute(text(f"""
             SELECT 1 FROM email_jobs ej JOIN contacts c ON c.id = ej.contact_id
             WHERE ej.sent_at >= :t0 AND ej.contact_id <> :cid
-              AND lower(split_part(c.email, '@', 2)) = :dom
+              AND {company_key_sql('c.email')} = :key
             LIMIT 1
-        """), {"t0": today_start_utc, "cid": contact_id, "dom": domain}).fetchone() is not None
-    return {"sends": int(row[0] or 0), "last_sent_at": row[1], "domain_sent_today": domain_today}
+        """), {"t0": today_start_utc, "cid": contact_id, "key": key}).fetchone() is not None
+        domain_bounces = count_domain_bounces(session, contact_id, domain, key)
+        company_replies = count_company_replies(session, contact_id, key)
+        win = session.execute(text(f"""
+            SELECT COUNT(*), MIN(ej.sent_at)
+            FROM email_jobs ej JOIN contacts c ON c.id = ej.contact_id
+            WHERE ej.status IN ('sent', 'bounced') AND ej.sent_at IS NOT NULL
+              AND ej.sent_at > now() - make_interval(days => :days)
+              AND {company_key_sql('c.email')} = :key
+        """), {"days": COMPANY_WINDOW_DAYS, "key": key}).fetchone()
+        company_sends_window, company_window_oldest = int(win[0] or 0), win[1]
+    return {"sends": int(row[0] or 0), "last_sent_at": row[1],
+            "domain_sent_today": domain_today, "domain_bounces": domain_bounces,
+            "company_replies": company_replies,
+            "company_sends_window": company_sends_window,
+            "company_window_oldest": company_window_oldest}
+
+
+def count_domain_bounces(session, contact_id: int, domain: str, key: str | None = None) -> int:
+    """Cuántas OTRAS casillas de la empresa rebotaron de forma permanente.
+    Si el usuario reactivó este contacto a mano (send_counter_reset_at), solo
+    cuentan los rebotes posteriores: ya vio los anteriores y decidió mandar."""
+    key = key or company_key(session, domain)
+    row = session.execute(text(f"""
+        SELECT COUNT(*) FROM contacts o, contacts me
+        WHERE me.id = :cid AND o.id <> :cid
+          AND o.bounced_at IS NOT NULL
+          AND o.bounce_reason = ANY(:reasons)
+          AND {company_key_sql('o.email')} = :key
+          AND (me.send_counter_reset_at IS NULL OR o.bounced_at > me.send_counter_reset_at)
+    """), {"cid": contact_id, "key": key, "reasons": list(DOMAIN_BLOCKING_BOUNCES)}).fetchone()
+    return int(row[0] or 0)
+
+
+def count_company_replies(session, contact_id: int, key: str) -> int:
+    """Cuántas OTRAS casillas de la empresa respondieron de verdad o derivaron.
+    Igual que con los rebotes, si el usuario reactivó este contacto después,
+    las respuestas anteriores no cuentan."""
+    row = session.execute(text(f"""
+        SELECT COUNT(*) FROM contacts o, contacts me
+        WHERE me.id = :cid AND o.id <> :cid
+          AND o.replied_at IS NOT NULL
+          AND o.reply_kind = ANY(:kinds)
+          AND {company_key_sql('o.email')} = :key
+          AND (me.send_counter_reset_at IS NULL OR o.replied_at > me.send_counter_reset_at)
+    """), {"cid": contact_id, "key": key, "kinds": list(COMPANY_BLOCKING_REPLIES)}).fetchone()
+    return int(row[0] or 0)

@@ -19,6 +19,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -300,6 +301,41 @@ def update_contact(contact_id: int, payload: schemas.ContactUpdate):
         raise HTTPException(status_code=exc.status.value, detail=exc.message)
 
 
+class DerivationActionPayload(BaseModel):
+    action: str  # hecha | descartada | usar_mail
+
+
+@app.post("/contacts/{contact_id}/derivation")
+def derivation_action(contact_id: int, payload: DerivationActionPayload):
+    try:
+        return crm_service.derivation_action(contact_id, payload.action)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status.value, detail=exc.message)
+
+
+class CompanyDomainPayload(BaseModel):
+    domain: str
+    company_name: str
+
+
+@app.get("/company-domains")
+def list_company_domains():
+    return crm_service.list_company_domains()
+
+
+@app.post("/company-domains")
+def add_company_domain(payload: CompanyDomainPayload):
+    try:
+        return crm_service.add_company_domain(payload.domain, payload.company_name)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status.value, detail=exc.message)
+
+
+@app.delete("/company-domains/{domain}")
+def delete_company_domain(domain: str):
+    return crm_service.delete_company_domain(domain)
+
+
 @app.post("/contacts/{contact_id}/use-alternative-email")
 def use_alternative_email(contact_id: int):
     try:
@@ -322,6 +358,21 @@ def delete_contact(contact_id: int):
         return crm_service.delete_contact(contact_id)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status.value, detail=exc.message)
+
+
+class SendingPausePayload(BaseModel):
+    paused: bool
+    reason: str | None = None
+
+
+@app.get("/sending-pause")
+def get_sending_pause():
+    return crm_service.get_sending_pause()
+
+
+@app.put("/sending-pause")
+def put_sending_pause(payload: SendingPausePayload):
+    return crm_service.set_sending_pause(payload.paused, payload.reason)
 
 
 @app.get("/cycle")

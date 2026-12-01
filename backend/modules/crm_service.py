@@ -704,6 +704,7 @@ _CONTACT_COLS = (
     "follow_up_date, portal_url, portal_status, discard_reason, source, notes, "
     "bounced_at, bounce_reason, industry, alternative_email, autoreply_reason, "
     "replied_at, reply_seen_at, reply_kind, last_sent_at, send_counter_reset_at, "
+    "derivation_kind, derivation_target, derivation_status, derivation_at, "
     "created_at, updated_at"
 )
 
@@ -804,13 +805,14 @@ def calcular_metricas(session, since: datetime | None = None) -> dict:
         SELECT
           COUNT(*) FILTER (WHERE replied_at >= :t0 AND reply_kind = 'real')          AS respuestas,
           COUNT(*) FILTER (WHERE replied_at >= :t0 AND reply_kind = 'auto')          AS autorespuestas,
+          COUNT(*) FILTER (WHERE replied_at >= :t0 AND reply_kind = 'derivacion')    AS derivaciones,
           COUNT(*) FILTER (WHERE bounced_at >= :t0)                                  AS contactos_rebotados,
           COUNT(*) FILTER (WHERE replied_at IS NOT NULL AND reply_kind = 'real'
                            AND reply_seen_at IS NULL)                                AS sin_ver
         FROM contacts
     """), {"t0": t0}).fetchone()
     enviados, rebotados, fallidos, contactados = (int(x or 0) for x in j)
-    respuestas, autorespuestas, contactos_rebotados, sin_ver = (int(x or 0) for x in c)
+    respuestas, autorespuestas, derivaciones, contactos_rebotados, sin_ver = (int(x or 0) for x in c)
     entregados = max(0, enviados - rebotados)
     return {
         "periodo": "hoy" if since else "total",
@@ -822,6 +824,7 @@ def calcular_metricas(session, since: datetime | None = None) -> dict:
         "contactados": contactados,
         "respuestas": respuestas,
         "autorespuestas": autorespuestas,
+        "derivaciones": derivaciones,
         "contactos_rebotados": contactos_rebotados,
         "sin_ver": sin_ver,
         "tasa_entrega": _pct(entregados, enviados),
@@ -1116,6 +1119,112 @@ def update_contact(contact_id: int, payload: dict) -> dict:
             {"id": contact_id},
         ).fetchone()
     return {**row_to_dict(updated), "cancelled_jobs": cancelled_jobs}
+
+
+DERIVATION_ACTIONS = {"hecha", "descartada", "usar_mail"}
+
+
+def derivation_action(contact_id: int, action: str) -> dict:
+    """Cierra la tarea de una derivación (sección "Te derivaron" de Hoy).
+
+    - hecha: ya se postuló en el portal / ya escribió a la otra casilla.
+    - descartada: no le interesa.
+    - usar_mail: (derivación a otra casilla) el contacto pasa a esa dirección
+      y vuelve a la cola desde cero (mismo flujo que "Usar el mail alternativo").
+    """
+    if action not in DERIVATION_ACTIONS:
+        raise ServiceError("Acción inválida.", HTTPStatus.UNPROCESSABLE_ENTITY)
+    with get_session() as session:
+        row = session.execute(text(
+            "SELECT derivation_kind, derivation_target FROM contacts WHERE id = :id"
+        ), {"id": contact_id}).fetchone()
+        if row is None:
+            raise ServiceError("Contacto no encontrado.", HTTPStatus.NOT_FOUND)
+        kind, target = row[0], row[1]
+        if not kind:
+            raise ServiceError("Este contacto no tiene una derivación.", HTTPStatus.UNPROCESSABLE_ENTITY)
+        if action == "usar_mail" and kind != "email":
+            raise ServiceError("Esta derivación es a un portal, no a otra casilla.",
+                               HTTPStatus.UNPROCESSABLE_ENTITY)
+    if action == "usar_mail":
+        use_alternative_email(contact_id)  # valida duplicados y reencola
+        action = "hecha"
+    now = now_utc()
+    with get_session() as session:
+        session.execute(text("""
+            UPDATE contacts
+            SET derivation_status = :st, reply_seen_at = :now,
+                portal_status = CASE WHEN derivation_kind = 'portal' AND :st = 'hecha'
+                                     THEN 'aplicado' ELSE portal_status END,
+                updated_at = :now
+            WHERE id = :id
+        """), {"st": action, "now": now, "id": contact_id})
+        verbo = "Tarea hecha" if action == "hecha" else "Tarea descartada"
+        insert_history(session, event_type="contact.derivation", entity_type="contact",
+                       entity_id=str(contact_id), message=f"{verbo}: {target}")
+        row = session.execute(text(f"SELECT {_CONTACT_COLS} FROM contacts WHERE id = :id"),
+                              {"id": contact_id}).fetchone()
+    return row_to_dict(row)
+
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+
+
+def _normalize_domain(value: str | None) -> str:
+    d = (value or "").strip().lower()
+    d = d.split("@")[-1]
+    for prefix in ("https://", "http://", "www."):
+        if d.startswith(prefix):
+            d = d[len(prefix):]
+    return d.split("/")[0].strip(".")
+
+
+def _company_key_from_name(name: str) -> str:
+    import unicodedata
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", plain).strip("-")
+
+
+def list_company_domains() -> list[dict]:
+    """Empresas con varios dominios: [{company_key, company_name, domains: [...]}]."""
+    with get_session() as session:
+        rows = session.execute(text("""
+            SELECT company_key, MAX(company_name), array_agg(domain ORDER BY domain)
+            FROM company_domains GROUP BY company_key ORDER BY MAX(company_name), company_key
+        """)).fetchall()
+    return [{"company_key": r[0], "company_name": r[1] or r[0], "domains": list(r[2] or [])}
+            for r in rows]
+
+
+def add_company_domain(domain: str, company_name: str) -> list[dict]:
+    from modules.send_rules import PUBLIC_DOMAINS
+    dom = _normalize_domain(domain)
+    name = (company_name or "").strip()
+    if not _DOMAIN_RE.fullmatch(dom):
+        raise ServiceError("Escribí un dominio, por ejemplo onetetra.com.", HTTPStatus.UNPROCESSABLE_ENTITY)
+    if dom in PUBLIC_DOMAINS:
+        raise ServiceError("Gmail, Hotmail y similares no son una empresa.", HTTPStatus.UNPROCESSABLE_ENTITY)
+    key = _company_key_from_name(name)
+    if not key:
+        raise ServiceError("Escribí el nombre de la empresa.", HTTPStatus.UNPROCESSABLE_ENTITY)
+    with get_session() as session:
+        session.execute(text("""
+            INSERT INTO company_domains (domain, company_key, company_name)
+            VALUES (:d, :k, :n)
+            ON CONFLICT (domain) DO UPDATE SET company_key = :k, company_name = :n
+        """), {"d": dom, "k": key, "n": name})
+        session.execute(text("UPDATE company_domains SET company_name = :n WHERE company_key = :k"),
+                        {"n": name, "k": key})
+        insert_history(session, event_type="company.domain", entity_type="company",
+                       entity_id=key, message=f"{dom} se cuenta como la empresa {name}")
+    return list_company_domains()
+
+
+def delete_company_domain(domain: str) -> list[dict]:
+    dom = _normalize_domain(domain)
+    with get_session() as session:
+        session.execute(text("DELETE FROM company_domains WHERE domain = :d"), {"d": dom})
+    return list_company_domains()
 
 
 def use_alternative_email(contact_id: int) -> dict:
@@ -1538,8 +1647,26 @@ def preview_import(filename: str, mime_type: str, raw_bytes: bytes, source: str)
                 WHERE bounced_at IS NULL AND email LIKE '%@%' GROUP BY 1
             """)).fetchall() if r[0]
         }
+        from modules.send_rules import DOMAIN_BLOCKING_BOUNCES, company_key_sql
+        # Rebotes por EMPRESA (un grupo de dominios cuenta como una sola) y
+        # después a cada dominio de la empresa, que es lo que mira el validador.
+        bounced_by_company = {
+            r[0]: int(r[1]) for r in session.execute(text(f"""
+                SELECT {company_key_sql('email')}, COUNT(*) FROM contacts
+                WHERE bounced_at IS NOT NULL AND email LIKE '%@%'
+                  AND bounce_reason = ANY(:reasons)
+                GROUP BY 1
+            """), {"reasons": list(DOMAIN_BLOCKING_BOUNCES)}).fetchall() if r[0]
+        }
+        bounced_domains = dict(bounced_by_company)
+        for dom, key in session.execute(text(
+            "SELECT domain, company_key FROM company_domains"
+        )).fetchall():
+            if key in bounced_by_company:
+                bounced_domains[dom] = bounced_by_company[key]
         try:
-            prepared = validate_candidates(prepared, known_domains, existing_emails)
+            prepared = validate_candidates(prepared, known_domains, existing_emails,
+                                           bounced_domains=bounced_domains)
         except Exception as exc:  # la validación nunca debe impedir importar
             print(f"[import] No se pudo validar dominios: {exc}")
         totals = summarize_candidates(prepared)
@@ -2626,6 +2753,92 @@ def _mark_limit_reached(s, contact_id: int, max_sends: int) -> None:
                        message=f"Recibió {max_sends} mails sin responder: pasa a revisión manual")
 
 
+def _company_bounced_why(stats: dict) -> str:
+    n = int(stats.get("domain_bounces") or 0)
+    casillas = "otra casilla" if n == 1 else f"otras {n} casillas"
+    return (f"No se envió: {casillas} de esta empresa ya rebotaron. "
+            "Revisá si la dirección es real antes de mandar.")
+
+
+def _company_replied_why(stats: dict) -> str:
+    n = int(stats.get("company_replies") or 0)
+    quien = "otra casilla" if n == 1 else f"otras {n} casillas"
+    return (f"No se envió: {quien} de esta empresa ya respondió o te derivó. "
+            "Mirá esa respuesta antes de escribir de nuevo.")
+
+
+def review_contacts_of_blocked_companies() -> int:
+    """Pasa a Revisar a los contactos en cola cuya empresa ya rebotó o ya
+    respondió (mismas reglas que send_rules.evaluate_send → 'empresa_rebota' /
+    'empresa_respondio'). Así no aparecen como "próximos envíos" en la cola
+    hasta que el worker llegue a ellos. Corre al arrancar y cada hora, junto
+    con el backfill. "Empresa" respeta los grupos de company_domains."""
+    from modules import send_rules
+
+    me_key = send_rules.company_key_sql("me.email")
+    o_key = send_rules.company_key_sql("o.email")
+    queued = """
+        me.next_action IN ('enviar', 'seguir')
+        AND me.bounced_at IS NULL
+        AND COALESCE(lower(me.status), '') NOT IN ('sacar', 'portal')
+        AND me.email LIKE '%@%'
+        AND lower(split_part(me.email, '@', 2)) <> ALL(:public)
+    """
+    params = {"public": list(send_rules.PUBLIC_DOMAINS),
+              "reasons": list(send_rules.DOMAIN_BLOCKING_BOUNCES),
+              "kinds": list(send_rules.COMPANY_BLOCKING_REPLIES)}
+    with get_session() as s:
+        bounced = s.execute(text(f"""
+            SELECT me.id, COUNT(o.id)
+            FROM contacts me
+            JOIN contacts o
+              ON o.id <> me.id
+             AND {o_key} = {me_key}
+             AND o.bounced_at IS NOT NULL
+             AND o.bounce_reason = ANY(:reasons)
+             AND (me.send_counter_reset_at IS NULL OR o.bounced_at > me.send_counter_reset_at)
+            WHERE {queued}
+              AND NOT EXISTS (
+                  SELECT 1 FROM email_jobs sj
+                  WHERE sj.contact_id = me.id AND sj.status = 'sent' AND sj.sent_at IS NOT NULL
+                    AND (me.send_counter_reset_at IS NULL OR sj.sent_at > me.send_counter_reset_at)
+              )
+            GROUP BY me.id
+        """), params).fetchall()
+        for cid, n in bounced:
+            _mark_needs_review(s, cid, _company_bounced_why({"domain_bounces": n}))
+        done = {cid for cid, _ in bounced}
+        replied = s.execute(text(f"""
+            SELECT me.id, COUNT(o.id)
+            FROM contacts me
+            JOIN contacts o
+              ON o.id <> me.id
+             AND {o_key} = {me_key}
+             AND o.replied_at IS NOT NULL
+             AND o.reply_kind = ANY(:kinds)
+             AND (me.send_counter_reset_at IS NULL OR o.replied_at > me.send_counter_reset_at)
+            WHERE {queued}
+            GROUP BY me.id
+        """), params).fetchall()
+        replied = [(cid, n) for cid, n in replied if cid not in done]
+        from modules.engagement_service import derivations_apply_enabled
+        if derivations_apply_enabled(s):
+            for cid, n in replied:
+                _mark_needs_review(s, cid, _company_replied_why({"company_replies": n}))
+        else:
+            # Modo prueba (regla nueva): solo se guarda la lista de quién pasaría a Revisar.
+            s.execute(text("""
+                INSERT INTO system_settings (key, value) VALUES ('company_reply_preview', :v)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """), {"v": json.dumps({"at": now_utc().isoformat(),
+                                    "contact_ids": [cid for cid, _ in replied]})})
+            replied = []
+    if bounced or replied:
+        print(f"[email_jobs] A Revisar: {len(bounced)} por empresa que rebotó, "
+              f"{len(replied)} por empresa que ya respondió")
+    return len(bounced) + len(replied)
+
+
 def _mark_needs_review(s, contact_id: int, why: str) -> None:
     """Sale de la cola y va a Revisar (p. ej. auto-respuesta con otro mail)."""
     s.execute(text("""
@@ -2706,6 +2919,10 @@ def _process_one_job(j: dict, rules) -> str:
                 elif verdict.reason == "mail_alternativo":
                     _mark_needs_review(s, j["contact_id"],
                                        "Auto-respuesta con otro mail de contacto: revisar a mano")
+                elif verdict.reason == "empresa_rebota":
+                    _mark_needs_review(s, j["contact_id"], _company_bounced_why(stats))
+                elif verdict.reason == "empresa_respondio":
+                    _mark_needs_review(s, j["contact_id"], _company_replied_why(stats))
         print(f"[email_jobs] Job {j['id']} no sale ({verdict.reason}) — {j.get('email')}")
         return "skipped"
 
@@ -2800,6 +3017,40 @@ def _process_one_job(j: dict, rules) -> str:
     return "sent"
 
 
+# ── Pausa manual de TODOS los envíos automáticos ───────────────────────────────
+# app_settings.sending_paused: vacío = activo; con texto = pausado (el texto es
+# el motivo). Frena la cola de email_jobs y los reenvíos del Asistente. Se usa
+# cuando hay que corregir plantillas/perfil y no puede salir ni un mail más.
+
+def get_sending_pause(session=None) -> dict:
+    def _read(s):
+        row = s.execute(text(
+            "SELECT value, updated_at FROM app_settings WHERE key = 'sending_paused'"
+        )).fetchone()
+        reason = (row[0] or "").strip() if row else ""
+        return {"paused": bool(reason), "reason": reason or None,
+                "since": row[1].isoformat() if row and reason and row[1] else None}
+    if session is not None:
+        return _read(session)
+    with get_session() as s:
+        return _read(s)
+
+
+def set_sending_pause(paused: bool, reason: str | None = None) -> dict:
+    value = ((reason or "").strip() or "Pausa manual") if paused else ""
+    with get_session() as s:
+        s.execute(text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('sending_paused', :val, :now)
+            ON CONFLICT (key) DO UPDATE SET value = :val, updated_at = :now
+        """), {"val": value, "now": now_utc()})
+        insert_history(s, event_type="sending.paused" if paused else "sending.resumed",
+                       entity_type="system", entity_id="email_jobs",
+                       message=(f"Envíos automáticos en pausa: {value}" if paused
+                                else "Envíos automáticos reactivados"))
+    return get_sending_pause()
+
+
 def process_pending_email_jobs() -> dict:
     """Una corrida del envío automático (cada 10 min y botón 'Enviar ahora').
 
@@ -2810,6 +3061,10 @@ def process_pending_email_jobs() -> dict:
     está disponible, la cola se pausa sin tocar ningún job.
     """
     from modules import gmail_service, send_rules
+
+    pause = get_sending_pause()
+    if pause["paused"]:
+        return {"sent": 0, "paused": "manual", "reason": pause["reason"]}
 
     _release_stuck_processing_jobs()
     reschedule_overdue_jobs()
@@ -2993,6 +3248,11 @@ def backfill_missing_email_jobs() -> int:
     `min_days_between` días del último envío.
     """
     from modules import send_rules
+
+    try:
+        review_contacts_of_blocked_companies()
+    except Exception as exc:
+        print(f"[email_jobs] No se pudo revisar empresas que rebotaron o respondieron: {exc}")
 
     with get_session() as session:
         sched_row = session.execute(

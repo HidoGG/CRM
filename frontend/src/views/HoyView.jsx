@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { API_BASE, apiFetch, updateJobOffer } from '../lib/api';
+import { API_BASE, apiFetch, derivationAction, updateJobOffer } from '../lib/api';
 import { useJobOffers, useMetrics } from '../lib/queries';
 import { APPLICATION_STATUS_LABEL, daysSinceContact } from '../lib/jobOffers';
 import { formatEstimatedSend } from '../lib/utils';
@@ -85,6 +85,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
       pending: m.en_cola ?? 0,
       replied: m.respuestas ?? 0,
       autoreplies: m.autorespuestas ?? 0,
+      derivations: m.derivaciones ?? 0,
       deliveryRate: m.tasa_entrega ?? null,
       bounceRate: m.tasa_rebote ?? null,
       replyRate: m.tasa_respuesta ?? null,
@@ -102,7 +103,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
   // Solo respuestas SIN revisar: el botón "Visto" las saca de la lista
   const recentReplied = useMemo(() =>
     activeContacts
-      .filter(c => c.replied_at && !c.reply_seen_at && c.reply_kind !== 'auto')
+      .filter(c => c.replied_at && !c.reply_seen_at && c.reply_kind !== 'auto' && c.reply_kind !== 'derivacion')
       .sort((a, b) => new Date(b.replied_at) - new Date(a.replied_at))
       .slice(0, 50),
     [activeContacts]
@@ -227,6 +228,9 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
       {/* ── Postulaciones para hacer seguimiento (pestaña Búsquedas) ── */}
       <JobFollowUps />
 
+      {/* ── Empresas que nos mandaron a un portal o a otra casilla ── */}
+      <DerivationTasks contacts={contacts} onRefresh={onRefresh} />
+
       {/* ── KPIs ── */}
       <div className="hoy-kpi-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 8 }}>
         <KpiCard
@@ -263,9 +267,11 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
           icon={<IconReply />}
           label="Respuestas"
           value={stats.replied}
-          sub={stats.replyRate !== null
-            ? `${stats.replyRate}% de los contactados${stats.autoreplies ? ` · ${stats.autoreplies} automáticas aparte` : ''}`
-            : stats.autoreplies ? `${stats.autoreplies} automáticas aparte` : '—'}
+          sub={[
+            stats.replyRate !== null ? `${stats.replyRate}% de los contactados` : null,
+            stats.autoreplies ? `${stats.autoreplies} automáticas aparte` : null,
+            stats.derivations ? `${stats.derivations} derivaciones aparte` : null,
+          ].filter(Boolean).join(' · ') || '—'}
           subColor={stats.replyRate > 5 ? 'green' : 'neutral'}
           iconBg="var(--accent-subtle)"
           iconColor="var(--accent)"
@@ -488,6 +494,103 @@ function JobFollowUps() {
           />
         </ContactRow>
       ))}
+    </DetailPanel>
+  );
+}
+
+/** Empresas que contestaron "postulate en el portal" o "mandá el CV a otra
+ *  casilla". No son respuestas reales: son tareas. Solo aparece si hay alguna. */
+function DerivationTasks({ contacts, onRefresh }) {
+  const [busyKey, setBusyKey] = useState(null);
+  const [error, setError] = useState('');
+  const pending = contacts
+    .filter(c => c.derivation_status === 'pendiente')
+    .sort((a, b) => new Date(b.derivation_at || 0) - new Date(a.derivation_at || 0));
+  if (pending.length === 0) return null;
+
+  async function act(contact, action) {
+    if (action === 'usar_mail' && !window.confirm(
+      `Se va a escribir a ${contact.derivation_target} en lugar de ${contact.email}. `
+      + 'El contacto vuelve a la cola desde cero (cuando los envíos estén activos).',
+    )) return;
+    const key = `${contact.id}-${action}`;
+    setBusyKey(key);
+    setError('');
+    try {
+      await derivationAction(contact.id, action);
+      await onRefresh?.('contacts');
+      if (action === 'usar_mail') await onRefresh?.('jobs');
+    } catch (e) {
+      setError(e.message || 'No se pudo guardar.');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  return (
+    <DetailPanel
+      title="Te derivaron: tareas pendientes"
+      count={pending.length}
+      emptyMsg=""
+      countColor="var(--accent)"
+      countBg="var(--accent-subtle)"
+    >
+      {error && <div role="alert" style={{ color: 'var(--red-text)', fontSize: '0.8rem' }}>{error}</div>}
+      {pending.map(c => {
+        const isPortal = c.derivation_kind === 'portal';
+        const safeUrl = isPortal && /^https?:\/\//i.test(c.derivation_target || '') ? c.derivation_target : null;
+        return (
+          <ContactRow
+            key={c.id}
+            icon={<IconReply />}
+            iconColor="var(--accent)"
+            iconBg="var(--accent-subtle)"
+            name={c.company || c.name || c.email}
+            company={isPortal
+              ? `Postularse en ${(c.derivation_target || '').replace(/^https?:\/\//i, '')}`
+              : `Te pidieron escribir a ${c.derivation_target}`}
+            detail={`Respondió ${c.email}`}
+            date={fmtDate(c.derivation_at)}
+            badge={isPortal ? 'Portal' : 'Otra casilla'}
+            badgeBg="var(--accent-subtle)"
+            badgeColor="var(--accent)"
+          >
+            {safeUrl && (
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ display: 'inline-flex', alignItems: 'center', fontSize: '0.72rem', fontWeight: 600, padding: '3px 8px', borderRadius: 5, background: 'var(--accent-subtle)', color: 'var(--accent)', border: '1px solid var(--accent)', textDecoration: 'none' }}
+              >
+                Abrir portal
+              </a>
+            )}
+            {!isPortal && (
+              <ActionButton
+                label="Usar este mail"
+                loading={busyKey === `${c.id}-usar_mail`}
+                variant="neutral"
+                onClick={() => act(c, 'usar_mail')}
+                title="El contacto pasa a esa dirección y vuelve a la cola desde cero."
+              />
+            )}
+            <ActionButton
+              label={isPortal ? 'Ya me postulé' : 'Ya le escribí'}
+              loading={busyKey === `${c.id}-hecha`}
+              variant="neutral"
+              onClick={() => act(c, 'hecha')}
+              title="Marca la tarea como hecha y la saca de esta lista."
+            />
+            <ActionButton
+              label="Descartar"
+              loading={busyKey === `${c.id}-descartada`}
+              variant="neutral"
+              onClick={() => act(c, 'descartada')}
+              title="No te interesa: saca la tarea de la lista."
+            />
+          </ContactRow>
+        );
+      })}
     </DetailPanel>
   );
 }

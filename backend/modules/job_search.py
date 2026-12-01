@@ -97,7 +97,7 @@ Senior / Jefe / Gerente con experiencia previa en ese puesto como excluyente; ex
 ingeniero; 100% administrativos sin componente técnico.
 SUMAN: Training / Trainee / Junior / Asistente / en formación; empresas con programas de carrera
 (YPF, Tecpetrol, PAE, Shell, TotalEnergies, SLB, Halliburton, Weatherford); piden título técnico;
-coinciden con sus certificaciones (BOP, Well Control, H2S, Altura, Coiled Tubing, Enganchador).
+coinciden con sus certificaciones (BOP, Well Control, H2S) o con su habilitación para Enganchador.
 
 Escala de nota:
 A = encaja casi exacto, postular ya
@@ -107,7 +107,9 @@ D = gaps importantes
 F = no aplica
 
 Sé honesto: no infles la nota. Experiencia real de Gabriel en pozo: ~1 año y 3 meses (DLS).
-No digas que cumple algo que no está en su perfil.
+No digas que cumple algo que no está en su perfil. Nunca digas que su categoría o puesto fue
+"Enganchador" (era Peón Práctico Cat. IV habilitado, cubriendo el puesto) ni que fue técnico
+hidráulico o de mantenimiento en Fluodinámica (fue Vendedor Técnico).
 
 ━━━ FORMATO DE RESPUESTA ━━━
 Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofertas, así:

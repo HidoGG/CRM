@@ -64,3 +64,15 @@ def test_validacion_completa():
 
     ok = out["ok@pampaenergia.com"]
     assert ok["decision"] == "approve" and ok["warnings"] == [] and ok["suggested_email"] is None
+
+
+def test_empresa_que_ya_reboto_queda_destildada():
+    cands = [{"email": "sofia.castillo@weatherford.com", "decision": "approve"},
+             {"email": "rrhh@ypf.com", "decision": "approve"}]
+    out = {c["email"]: c for c in validate_candidates(
+        cands, {"weatherford.com": 3, "ypf.com": 5}, set(), mx={},
+        bounced_domains={"weatherford.com": 7})}
+    w = out["sofia.castillo@weatherford.com"]
+    assert w["decision"] == "pending" and "7 casillas" in w["reason"]
+    assert any("ya rebotaron" in x for x in w["warnings"])
+    assert out["rrhh@ypf.com"]["decision"] == "approve"

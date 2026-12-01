@@ -112,6 +112,10 @@ def send_due_resends() -> dict:
     SKIP LOCKED para no pisarse si esto tarda más que el intervalo del job.
     """
     from modules import career_cv, gmail_service
+    from modules.crm_service import get_sending_pause
+
+    if get_sending_pause()["paused"]:
+        return {"sent": 0, "failed": 0, "paused": True}
 
     now = datetime.now(timezone.utc)
     sent_count = 0

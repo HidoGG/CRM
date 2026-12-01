@@ -72,8 +72,8 @@ relleno ("se encuentra preparado para", "cuenta con sólida formación") y PROHI
 persona con nombre propio.
   MAL: "Gabriel Hidalgo es un técnico especializado en sistemas hidráulicos... Busca incorporarse
   como Operador Especialista en Kompass." (tercera persona + implica que el cargo ya es suyo)
-  BIEN: "Técnico especializado en sistemas hidráulicos de alta presión y operaciones de pozo, con
-  certificaciones en Control de Pozos y Coiled Tubing. Orientado a roles de flowback y pruebas de
+  BIEN: "Técnico Superior en Petróleo y Gas con experiencia en intervención de pozos (Pulling), con
+  formación en Control de Pozos y Coiled Tubing. Orientado a roles de flowback y pruebas de
   producción en la cuenca neuquina."
 
 [EXPERIENCIA]
@@ -98,7 +98,7 @@ honestidad abajo)
 **Título Académico** — Institución | Fecha
 _Materias o detalle relevante (itálica, solo si es relevante para el puesto)_
 **Segundo título** — Institución | Estado
-IMPORTANTE: para la "Tecnicatura en Programación — UTN", SIEMPRE incluí la línea itálica
+IMPORTANTE: para la "Tecnicatura Universitaria en Programación — UTN", SIEMPRE incluí la línea itálica
 "Desarrollo de software aplicado a procesos industriales..." tal cual figura en el perfil —
 nunca la recortes por espacio. Es lo que deja en claro que estudia programación para aplicarla
 a su rubro (Oil & Gas / industria), no para irse del sector — importante para cualquier puesto.
@@ -116,7 +116,7 @@ a) Nombra el PUESTO o LA TAREA GLOBAL que ofrece {empresa} (ej. "Flow Back", "Op
    [PERFIL] como objetivo explícito ("orientado a roles de X") — NUNCA en [COMPETENCIAS] ni en
    [EXPERIENCIA] como si ya lo supiera hacer.
 b) Nombra una tarea, herramienta o equipo puntual que el PERFIL REAL de Gabriel (arriba) prueba
-   que manejó (ej. "piletas", "líneas de alta presión", "BOP"): es una competencia real, va
+   que manejó (ej. "piletas", "varillas y tubing", "BOP"): es una competencia real, va
    literal en [COMPETENCIAS] o [EXPERIENCIA].
 c) Describe una condición o beneficio de la EMPRESA (ej. "ofrecen capacitación", régimen de
    turnos): no es una habilidad de Gabriel, no la pongas como si lo fuera.
