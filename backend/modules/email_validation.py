@@ -104,7 +104,8 @@ def suggest_domain(domain: str, known: dict[str, int]) -> str | None:
 
 
 def validate_candidates(candidates: list[dict], known_domains: dict[str, int],
-                        existing_emails: set[str], mx: dict[str, bool | None] | None = None) -> list[dict]:
+                        existing_emails: set[str], mx: dict[str, bool | None] | None = None,
+                        bounced_domains: dict[str, int] | None = None) -> list[dict]:
     """Agrega a cada candidato `warnings` (lista de textos) y `suggested_email`.
 
     - Dominio que no recibe correo → aviso; si no hay sugerencia, 'invalid'.
@@ -112,6 +113,8 @@ def validate_candidates(candidates: list[dict], known_domains: dict[str, int],
       destildado si además el dominio no recibe correo).
     - Casi igual a un email existente → 'duplicate' (destildado).
     - Dominio público → la empresa queda vacía (nunca "Gmail").
+    - Empresa con casillas que ya rebotaron (`bounced_domains`: dominio →
+      cantidad) → aviso y destildado: el envío la mandaría a Revisar igual.
     `mx` se puede pasar ya calculado (tests); si no, se consulta.
     """
     known = dict(known_domains)
@@ -157,6 +160,14 @@ def validate_candidates(candidates: list[dict], known_domains: dict[str, int],
                 c["reason"] = f"Dominio parecido a uno conocido — ¿{suggested}?"
             elif status is None and dom not in known:
                 warnings.append("No se pudo comprobar si el dominio recibe correo.")
+            n_bounced = (bounced_domains or {}).get(dom, 0)
+            if n_bounced and not looks_like_public_domain(dom):
+                casillas = "otra casilla" if n_bounced == 1 else f"{n_bounced} casillas"
+                warnings.append(f"De esta empresa ya rebotaron {casillas}: "
+                                "puede que esta tampoco exista.")
+                if c.get("decision") == "approve":
+                    c["decision"] = "pending"
+                    c["reason"] = f"La empresa ya rebotó {casillas}"
             near = next((f"{local}@{d}" for d in sorted(by_local.get(local, ()))
                          if d != dom and levenshtein(d, dom) <= 2), None)
             if near and c.get("decision") in ("approve", "pending"):

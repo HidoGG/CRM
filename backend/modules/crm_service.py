@@ -1538,8 +1538,18 @@ def preview_import(filename: str, mime_type: str, raw_bytes: bytes, source: str)
                 WHERE bounced_at IS NULL AND email LIKE '%@%' GROUP BY 1
             """)).fetchall() if r[0]
         }
+        from modules.send_rules import DOMAIN_BLOCKING_BOUNCES
+        bounced_domains = {
+            r[0]: int(r[1]) for r in session.execute(text("""
+                SELECT lower(split_part(email, '@', 2)), COUNT(*) FROM contacts
+                WHERE bounced_at IS NOT NULL AND email LIKE '%@%'
+                  AND bounce_reason = ANY(:reasons)
+                GROUP BY 1
+            """), {"reasons": list(DOMAIN_BLOCKING_BOUNCES)}).fetchall() if r[0]
+        }
         try:
-            prepared = validate_candidates(prepared, known_domains, existing_emails)
+            prepared = validate_candidates(prepared, known_domains, existing_emails,
+                                           bounced_domains=bounced_domains)
         except Exception as exc:  # la validación nunca debe impedir importar
             print(f"[import] No se pudo validar dominios: {exc}")
         totals = summarize_candidates(prepared)
@@ -2626,6 +2636,51 @@ def _mark_limit_reached(s, contact_id: int, max_sends: int) -> None:
                        message=f"Recibió {max_sends} mails sin responder: pasa a revisión manual")
 
 
+def _company_bounced_why(stats: dict) -> str:
+    n = int(stats.get("domain_bounces") or 0)
+    casillas = "otra casilla" if n == 1 else f"otras {n} casillas"
+    return (f"No se envió: {casillas} de esta empresa ya rebotaron. "
+            "Revisá si la dirección es real antes de mandar.")
+
+
+def review_contacts_of_bounced_companies() -> int:
+    """Pasa a Revisar a los contactos en cola cuya empresa ya rebotó (misma
+    regla que send_rules.evaluate_send → 'empresa_rebota'). Así no aparecen
+    como "próximos envíos" en la cola hasta que el worker llegue a ellos.
+    Corre al arrancar y cada hora, junto con el backfill."""
+    from modules import send_rules
+
+    with get_session() as s:
+        rows = s.execute(text("""
+            SELECT me.id, COUNT(o.id)
+            FROM contacts me
+            JOIN contacts o
+              ON o.id <> me.id
+             AND lower(split_part(o.email, '@', 2)) = lower(split_part(me.email, '@', 2))
+             AND o.bounced_at IS NOT NULL
+             AND o.bounce_reason = ANY(:reasons)
+             AND (me.send_counter_reset_at IS NULL OR o.bounced_at > me.send_counter_reset_at)
+            WHERE me.next_action IN ('enviar', 'seguir')
+              AND me.bounced_at IS NULL
+              AND COALESCE(lower(me.status), '') NOT IN ('sacar', 'portal')
+              AND me.email LIKE '%@%'
+              AND lower(split_part(me.email, '@', 2)) <> ALL(:public)
+              AND NOT EXISTS (
+                  SELECT 1 FROM email_jobs sj
+                  WHERE sj.contact_id = me.id AND sj.status = 'sent' AND sj.sent_at IS NOT NULL
+                    AND (me.send_counter_reset_at IS NULL OR sj.sent_at > me.send_counter_reset_at)
+              )
+            GROUP BY me.id
+        """), {"reasons": list(send_rules.DOMAIN_BLOCKING_BOUNCES),
+               "public": list(send_rules.PUBLIC_DOMAINS)}).fetchall()
+        for cid, n in rows:
+            _mark_needs_review(s, cid, _company_bounced_why({"domain_bounces": n}))
+    moved = len(rows)
+    if moved:
+        print(f"[email_jobs] {moved} contacto(s) a Revisar: su empresa ya rebotó")
+    return moved
+
+
 def _mark_needs_review(s, contact_id: int, why: str) -> None:
     """Sale de la cola y va a Revisar (p. ej. auto-respuesta con otro mail)."""
     s.execute(text("""
@@ -2706,6 +2761,8 @@ def _process_one_job(j: dict, rules) -> str:
                 elif verdict.reason == "mail_alternativo":
                     _mark_needs_review(s, j["contact_id"],
                                        "Auto-respuesta con otro mail de contacto: revisar a mano")
+                elif verdict.reason == "empresa_rebota":
+                    _mark_needs_review(s, j["contact_id"], _company_bounced_why(stats))
         print(f"[email_jobs] Job {j['id']} no sale ({verdict.reason}) — {j.get('email')}")
         return "skipped"
 
@@ -2993,6 +3050,11 @@ def backfill_missing_email_jobs() -> int:
     `min_days_between` días del último envío.
     """
     from modules import send_rules
+
+    try:
+        review_contacts_of_bounced_companies()
+    except Exception as exc:
+        print(f"[email_jobs] No se pudo revisar empresas que rebotaron: {exc}")
 
     with get_session() as session:
         sched_row = session.execute(

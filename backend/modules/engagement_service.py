@@ -34,6 +34,7 @@ _STATUS_CODE_MAP = [
     ("5.1.2", "dominio_invalido"),      # Bad destination system address
     ("5.1.3", "direccion_invalida"),    # Bad destination mailbox address syntax
     ("5.1.6", "usuario_inexistente"),   # Mailbox moved permanently (no forwarding)
+    ("5.4.1", "direccion_invalida"),    # Recipient address rejected: Access denied (Microsoft 365)
     ("5.2.1", "casilla_desactivada"),   # Mailbox disabled, not accepting messages
     ("5.2.2", "casilla_llena"),         # Mailbox full
     ("5.2.3", "tamano_excedido"),       # Message length exceeds administrative limit

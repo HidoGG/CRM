@@ -106,6 +106,23 @@ def test_dominio_publico_no_cuenta_como_empresa():
     assert evaluate_send(c, JOB, {**NO_STATS, "domain_sent_today": True}, R, NOW).ok
 
 
+def test_empresa_que_ya_reboto_va_a_revisar():
+    # Caso Weatherford: otras casillas de la empresa rebotaron → la nueva no sale.
+    v = evaluate_send(OK_CONTACT, JOB, {**NO_STATS, "domain_bounces": 7}, R, NOW)
+    assert not v.ok and v.reason == "empresa_rebota" and v.retry_after is None
+
+
+def test_empresa_que_reboto_no_frena_el_recordatorio_de_una_casilla_que_ya_llego():
+    stats = {**NO_STATS, "sends": 1, "last_sent_at": NOW - timedelta(days=31),
+             "domain_bounces": 3}
+    assert evaluate_send(OK_CONTACT, JOB, stats, R, NOW).ok
+
+
+def test_rebotes_de_gmail_no_frenan_otras_casillas_de_gmail():
+    c = {**OK_CONTACT, "email": "juan@gmail.com"}
+    assert evaluate_send(c, JOB, {**NO_STATS, "domain_bounces": 5}, R, NOW).ok
+
+
 def test_limite_diario_automatico_8_a_17_cada_20_min_es_27():
     r = rules_from_schedule({"start_hour_art": 8, "end_hour_art": 17, "interval_minutes": 20})
     assert r.daily_limit == 27
