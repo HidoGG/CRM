@@ -143,6 +143,31 @@ export function Sidebar({ activeView, setActiveView, statusMessage, overdueCount
           {isDark ? 'Modo claro' : 'Modo oscuro'}
         </button>
       )}
+
+      {/* Cerrar sesión (solo con el login de Supabase activo) */}
+      {authEnabled && (
+        <button
+          type="button"
+          onClick={() => supabase.auth.signOut()}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            width: '100%',
+            borderRadius: 8,
+            padding: '9px 12px',
+            fontSize: '0.85rem',
+            fontWeight: 500,
+            cursor: 'pointer',
+            border: '1px solid var(--border-faint)',
+            background: 'transparent',
+            color: 'var(--text-secondary)',
+            transition: 'all 0.15s ease',
+          }}
+        >
+          Cerrar sesión
+        </button>
+      )}
     </aside>
   );
 }
