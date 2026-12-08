@@ -514,10 +514,11 @@ def _store_offer(db: Session, offer: dict, meta: dict) -> str:
         if existing[1] == "internet":
             db.execute(text("""
                 UPDATE job_offers SET origin = 'both', gmail_message_id = :mid, gmail_label = :label,
-                       gmail_url = :gurl, updated_at = :now
+                       gmail_url = :gurl, mail_link = COALESCE(mail_link, :mlink), updated_at = :now
                 WHERE id = :id
             """), {"id": existing[0], "mid": meta["message_id"], "label": meta["label"],
-                   "gurl": meta["gmail_url"], "now": meta["run_at"]})
+                   "gurl": meta["gmail_url"], "mlink": offer["url"] if ukey else None,
+                   "now": meta["run_at"]})
             return "merged"
         return "known"
     hits = keyword_hits(offer["title"])

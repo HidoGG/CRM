@@ -67,7 +67,11 @@ export function buildAnalyzeMessage(offer) {
     `Puesto: ${offer.title}`,
     offer.location ? `Ubicación: ${offer.location}` : null,
     offer.source ? `Portal: ${offer.source}` : null,
-    offer.url ? `Link: ${offer.url}` : null,
+    offer.url
+      ? ((offer.link_status ? offer.link_status === 'confirmado' : offer.url_verified)
+        ? `Link: ${offer.url}`
+        : `Link (sin confirmar, puede no existir): ${offer.url}`)
+      : null,
     offer.posted_text ? `Publicado: ${offer.posted_text}` : null,
   ].filter((l) => l !== null);
   if (offer.aviso_summary) {

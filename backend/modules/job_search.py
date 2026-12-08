@@ -10,18 +10,17 @@ Flujo de run_search():
 2. Se resuelven los links de las fuentes que Google usó (grounding) a links reales.
 3. Otra llamada (sin buscador, con el perfil completo) evalúa las ofertas encontradas
    en JSON con nota A–F. Si el link de una oferta coincide con una fuente real,
-   url_verified=True — así la UI marca cuando un link podría no existir.
+   el link queda 'confirmado'. Los demás se revisan con modules/offer_links (vencido /
+   sin confirmar / portada o listado → el link pasa a url_previous).
 4. Se descartan D/F, otras provincias y ofertas ya conocidas (cualquier estado).
 5. Las nuevas se guardan con status='result'.
 """
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import os
 import re
-import socket
 import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +30,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from modules.database import engine, now_utc, row_to_dict
+from modules import offer_links
 from modules.gabriel_profile import GABRIEL_PROFILE
 
 _MODEL_NAME = os.getenv("JOB_SEARCH_GEMINI_MODEL") or os.getenv("CAREER_GEMINI_MODEL", "gemini-3.5-flash")
@@ -247,70 +247,6 @@ def _resolve_many(uris: list[str]) -> dict[str, str]:
     with ThreadPoolExecutor(max_workers=12) as pool:
         resolved = list(pool.map(_resolve_redirect, uris))
     return {u: r for u, r in zip(uris, resolved) if r}
-
-
-# ── Chequeo de que el link exista ────────────────────────────────────────────
-
-_BLOCKED_NETS = [ipaddress.ip_network(n) for n in (
-    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-    "169.254.0.0/16", "0.0.0.0/8", "::1/128", "fc00::/7", "fe80::/10",
-)]
-_BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-)
-
-
-def _is_public_host(host: str) -> bool:
-    """Evita que un link raro haga que el servidor consulte direcciones internas."""
-    try:
-        for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP):
-            ip = ipaddress.ip_address(info[4][0])
-            if any(ip in net for net in _BLOCKED_NETS):
-                return False
-        return True
-    except (socket.gaierror, ValueError):
-        return False
-
-
-def _check_live(url: str) -> str:
-    """'ok' (respondió 200 — NO garantiza que el aviso exista), 'broken' (404/410 o
-    te manda a la portada) o 'unknown'.
-
-    Muchos portales bloquean consultas automáticas (403/429/999) → 'unknown',
-    que no es lo mismo que roto: el link se deja, marcado como "sin confirmar".
-    """
-    import requests
-
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return "broken"
-        if not _is_public_host(parsed.hostname):
-            return "unknown"
-        resp = requests.get(
-            url, timeout=7, allow_redirects=True, stream=True,
-            headers={"User-Agent": _BROWSER_UA, "Accept-Language": "es-AR,es;q=0.9"},
-        )
-        resp.close()
-        if resp.status_code in (404, 410):
-            return "broken"
-        if 200 <= resp.status_code < 300:
-            # Aviso vencido: muchos portales redirigen a la portada o al listado
-            if resp.history and not _is_specific_page(resp.url):
-                return "broken"
-            return "ok"
-        return "unknown"
-    except Exception:
-        return "unknown"
-
-
-def _check_many(urls: list[str]) -> dict[str, str]:
-    urls = list(dict.fromkeys(u for u in urls if u))[:30]
-    if not urls:
-        return {}
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        return dict(zip(urls, pool.map(_check_live, urls)))
 
 
 # ── Parseo de la respuesta ───────────────────────────────────────────────────
@@ -572,15 +508,20 @@ async def _run_internet(run_at) -> dict:
             continue
         candidates.append(offer)
 
-    # Links que Google no confirmó: se abren para ver si existen. Rotos → se quitan
-    # (la UI ofrece "Buscar en Google" en su lugar). Un 200 NO confirma: Bumeran,
-    # Computrabajo y ZonaJobs responden 200 aunque el aviso no exista (probado).
-    to_check = [o["url"] for o in candidates if o["url"] and not o["url_verified"]]
-    live = await asyncio.to_thread(_check_many, to_check)
-    for offer in candidates:
-        if live.get(offer["url"] or "") == "broken":
+    # Estado del link (modules/offer_links): confirmado por Google, revisado en
+    # vivo (404, redirección a listado, "ya no está disponible", título que no
+    # coincide) o genérico (portada/listado). Vencido o genérico → el link pasa
+    # a url_previous y la tarjeta ofrece "Buscar en Google".
+    checks = await asyncio.to_thread(
+        offer_links.assess_many,
+        [(o["url"], o["title"], o["url_verified"]) for o in candidates],
+    )
+    for offer, check in zip(candidates, checks):
+        if check["url"] != offer["url"]:
             broken_links += 1
-            offer["url"] = offer["url_key"] = None
+        offer.update(check)
+        offer["url_key"] = url_key(offer["url"])  # un link genérico no sirve para deduplicar
+        offer["url_verified"] = check["link_status"] == offer_links.CONFIRMADO
 
     with Session(engine) as db:
         for offer in candidates:
@@ -609,11 +550,13 @@ async def _run_internet(run_at) -> dict:
                                             posted_text, score, meets, gaps, reason, cv_recommended,
                                             cv_file_id,
                                             aviso_summary, url_verified, status, search_run_at,
+                                            link_status, link_note, link_checked_at, url_previous,
                                             created_at, updated_at)
                     VALUES (:title, :company, :location, :source, :url, :url_key, :dkey,
                             :posted_text, :score, :meets, :gaps, :reason, :cv_recommended,
                             :cv_file_id,
-                            :aviso_summary, :url_verified, 'result', :run_at, :run_at, :run_at)
+                            :aviso_summary, :url_verified, 'result', :run_at,
+                            :link_status, :link_note, :run_at, :url_previous, :run_at, :run_at)
                     ON CONFLICT DO NOTHING
                     RETURNING id
                 """),
@@ -638,12 +581,16 @@ async def _run_internet(run_at) -> dict:
 
 
 def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at) -> None:
-    """Pisa TODOS los datos visibles con los de internet (también el link: si
-    internet no trajo link, queda sin link y no el del mail). El link al mail
-    (gmail_url) se conserva para el botón "Ver mail"."""
+    """Pisa TODOS los datos visibles con los de internet (también `url`, que es
+    lo único que puede llegar a la IA). El link del aviso que vino en el mail se
+    guarda en `mail_link` (solo para mostrar si internet no trajo uno confirmado)
+    y gmail_url se conserva para el botón "Ver mail"."""
     db.execute(
         text("""
             UPDATE job_offers SET
+                mail_link = COALESCE(mail_link, CASE WHEN origin = 'gmail' THEN url END),
+                link_status = :link_status, link_note = :link_note,
+                link_checked_at = :run_at, url_previous = :url_previous,
                 title = :title, company = :company, location = :location, source = :source,
                 url = CASE WHEN EXISTS (
                           SELECT 1 FROM job_offers o WHERE o.url_key = :url_key AND o.id <> :id)
@@ -683,6 +630,7 @@ def list_offers(status: str) -> list[dict]:
                         FALSE) AS follow_up_due
                 FROM job_offers
                 WHERE status = :status
+                  AND (:status <> 'result' OR score IS NULL OR score NOT IN ('D', 'F'))
                 ORDER BY {order}
                 LIMIT 300
             """),

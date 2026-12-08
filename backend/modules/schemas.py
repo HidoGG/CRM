@@ -250,7 +250,8 @@ class CareerResendScheduleRequest(BaseModel):
 # Búsquedas — ofertas laborales y postulaciones
 # ---------------------------------------------------------------------------
 
-JOB_OFFER_STATUSES = {"result", "saved", "dismissed"}
+# archived = la sacó el sistema (ej. notas D/F viejas); dismissed = la descartó el usuario.
+JOB_OFFER_STATUSES = {"result", "saved", "dismissed", "archived"}
 APPLICATION_STATUSES = {"pendiente", "postulado", "en_proceso", "entrevista", "rechazado", "cerrado"}
 
 
