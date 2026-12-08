@@ -56,7 +56,13 @@ async def lifespan(app: FastAPI):
         run_migrations()
     except Exception as exc:
         print(f"[startup] Error en migraciones Alembic: {exc} — continuando igualmente")
-    init_db()
+    # Ajustes de arranque (cronograma por defecto, jobs trabados): si la base
+    # falla un momento (ej. una conexión del pool en solo lectura) el servidor
+    # igual arranca; las tareas periódicas reintentan solas.
+    try:
+        init_db()
+    except Exception as exc:
+        print(f"[startup] Error en init_db: {exc} — continuando igualmente")
     _scheduler.add_job(
         crm_service.process_pending_email_jobs,
         trigger="interval",

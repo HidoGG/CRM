@@ -7,7 +7,12 @@ Crea respaldos/<fecha-hora>/ con:
   - <tabla>.json.gz  — todas las filas de cada tabla de `public`.
   - permisos.json    — RLS y permisos de anon/authenticated (para volver atrás).
 La carpeta respaldos/ está en .gitignore: tiene datos personales, nunca se sube.
-La conexión se abre en modo SOLO LECTURA: este script no puede modificar nada.
+Cada transacción es de SOLO LECTURA (BEGIN READ ONLY): no puede modificar nada.
+
+OJO: nunca usar `SET SESSION ... READ ONLY` (ni ningún SET de sesión) contra el
+puerto 6543: es un pool en modo transacción, el ajuste queda pegado a la
+conexión y el pool se la presta después al backend de Render, que pasa a fallar
+con "read-only transaction" (pasó el 8/12/2026 y tumbó el arranque).
 """
 import gzip
 import json
@@ -33,7 +38,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     with psycopg.connect(url, prepare_threshold=None) as conn:
-        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        conn.read_only = True  # psycopg abre cada transacción con BEGIN READ ONLY
         tables = [r[0] for r in conn.execute(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename")]
         total = 0
