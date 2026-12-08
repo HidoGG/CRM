@@ -758,36 +758,44 @@ function ActionLinkButtons({ offer }) {
       </>
     );
   }
-  if (!offer.url) {
+  const confirmed = offer.url && (offer.link_status
+    ? offer.link_status === 'confirmado'
+    : offer.url_verified);
+  if (confirmed) {
     return (
       <>
-        <LinkButton href={googleSearchUrl(offer)} title="No tenemos el link del aviso: lo buscamos en Google">
-          Buscar en Google
-        </LinkButton>
+        <LinkButton href={offer.url} title={offer.link_note || 'Link confirmado'}>Ver aviso</LinkButton>
         {viewMail}
       </>
     );
   }
+  // Sin link confirmado: primero Google; el link dudoso (o el del mail) queda como opción secundaria.
+  const expired = offer.link_status === 'vencido';
+  const warning = expired ? '⚠ aviso vencido' : '⚠ link sin confirmar';
+  const why = offer.link_note
+    || 'No se pudo confirmar que el link lleve al aviso: puede estar vencido o mal copiado.';
   return (
     <>
-      <LinkButton href={offer.url}>Ver aviso</LinkButton>
-      {viewMail}
-      {!offer.url_verified && (
-        <>
-          <span
-            title="Google no confirmó este link: puede estar vencido o mal copiado. Si no abre, usá Buscar en Google."
-            style={{ fontSize: '0.74rem', color: 'var(--amber-text)', fontWeight: 600 }}
-          >
-            ⚠ link sin confirmar
-          </span>
-          <LinkButton href={googleSearchUrl(offer)}>Buscar en Google</LinkButton>
-        </>
+      <LinkButton href={googleSearchUrl(offer)} title="Busca el aviso en Google con el puesto, la empresa y el lugar">
+        Buscar en Google
+      </LinkButton>
+      {offer.mail_link && (
+        <LinkButton href={offer.mail_link} secondary title="Link del aviso tal como vino en el mail">
+          Ver aviso (del mail)
+        </LinkButton>
       )}
+      {offer.url && (
+        <LinkButton href={offer.url} secondary title={why}>Ver aviso</LinkButton>
+      )}
+      {viewMail}
+      <span title={why} style={{ fontSize: '0.74rem', color: 'var(--amber-text)', fontWeight: 600 }}>
+        {warning}
+      </span>
     </>
   );
 }
 
-function LinkButton({ href, title, children }) {
+function LinkButton({ href, title, secondary = false, children }) {
   return (
     <a
       href={href}
@@ -795,9 +803,12 @@ function LinkButton({ href, title, children }) {
       rel="noopener noreferrer"
       title={title}
       style={{
-        display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', fontWeight: 600,
+        display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem',
+        fontWeight: secondary ? 500 : 600,
         padding: '5px 10px', borderRadius: 7, textDecoration: 'none',
-        background: 'var(--surface-raised)', color: 'var(--text-primary)', border: '1px solid var(--border)',
+        background: secondary ? 'transparent' : 'var(--surface-raised)',
+        color: secondary ? 'var(--text-secondary)' : 'var(--text-primary)',
+        border: secondary ? '1px dashed var(--border)' : '1px solid var(--border)',
       }}
     >
       {children} <ExternalIcon />
