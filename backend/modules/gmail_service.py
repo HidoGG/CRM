@@ -14,12 +14,23 @@ from cryptography.fernet import Fernet
 
 
 # ---------------------------------------------------------------------------
-# Cifrado Fernet del token OAuth — deriva clave desde CRM_API_KEY con SHA-256
+# Cifrado Fernet del token OAuth — deriva la clave con SHA-256 de GMAIL_TOKEN_KEY.
+# GMAIL_TOKEN_KEY es independiente de CRM_API_KEY: así la clave de la API se
+# puede cambiar sin perder el permiso de Gmail. Si no está definida se usa
+# CRM_API_KEY (comportamiento anterior; el token guardado hoy está cifrado así).
 # ---------------------------------------------------------------------------
 
+def _token_key_source() -> str:
+    # Sin .strip(): el valor tiene que ser idéntico al que cifró el token.
+    own = os.environ.get("GMAIL_TOKEN_KEY", "")
+    if own.strip():
+        return own
+    return os.environ.get("CRM_API_KEY", "dev-insecure-key")
+
+
 def _get_fernet() -> Fernet:
-    """Deriva una clave Fernet de 32 bytes a partir de CRM_API_KEY."""
-    key_source = os.environ.get("CRM_API_KEY", "dev-insecure-key")
+    """Deriva una clave Fernet de 32 bytes a partir de GMAIL_TOKEN_KEY."""
+    key_source = _token_key_source()
     derived = hashlib.sha256(key_source.encode()).digest()
     fernet_key = base64.urlsafe_b64encode(derived)
     return Fernet(fernet_key)
@@ -277,14 +288,14 @@ def _get_credentials():
         return None
 
     # Si el token no se puede leer NO se borra: casi siempre es una clave
-    # CRM_API_KEY distinta (ej. backend local apuntando a la base de producción
+    # GMAIL_TOKEN_KEY/CRM_API_KEY distinta (ej. backend local apuntando a la base de producción
     # sin esa clave). Borrarlo desconectaba Gmail en producción. Reconectar
     # desde Configuración pisa el token igual.
     try:
         token_dict = _load_token(token_str)
         if not token_dict:
             print("[gmail_service] No se pudo descifrar el permiso de Gmail "
-                  "(¿CRM_API_KEY distinta?). No se borra.")
+                  "(¿GMAIL_TOKEN_KEY distinta?). No se borra.")
             return None
         creds = Credentials.from_authorized_user_info(token_dict, SCOPES)
     except Exception as exc:
@@ -557,7 +568,7 @@ def get_status() -> dict:
                 "needs_reauth": False, "paused_jobs": 0, "last_error": ""}
 
     # Detectar token ilegible ANTES de que _get_credentials() lo borre.
-    # Ocurre cuando CRM_API_KEY rotó y el token Fernet ya no se puede descifrar.
+    # Ocurre cuando la clave de cifrado (GMAIL_TOKEN_KEY) cambió y el token Fernet ya no se puede descifrar.
     needs_reauth = False
     raw = _load_token_str()
     if raw and not _load_token(raw):

@@ -1,3 +1,4 @@
+import { authEnabled, supabase } from '../../lib/supabaseClient';
 import React from 'react';
 
 const SunIcon = () => (
