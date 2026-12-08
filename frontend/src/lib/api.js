@@ -2,7 +2,6 @@
 import { authEnabled, supabase } from './supabaseClient';
 
 export const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
-const _API_KEY = import.meta.env.VITE_API_KEY || '';
 
 // Token de sesión de Supabase (si el login está activo). Se mantiene
 // actualizado vía onAuthStateChange en AppShell.
@@ -11,13 +10,13 @@ export function setAccessToken(token) {
   _accessToken = token || '';
 }
 
-/** Drop-in fetch que inyecta credenciales en todas las llamadas al backend. */
+/** Drop-in fetch que inyecta la sesión en todas las llamadas al backend.
+ *  La web NUNCA manda la clave de la API (X-API-Key): todo lo que se compila
+ *  acá queda público en el navegador. Esa clave es solo para pg_cron. */
 export function apiFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   if (authEnabled && _accessToken) {
     headers.set('Authorization', `Bearer ${_accessToken}`);
-  } else if (_API_KEY) {
-    headers.set('X-API-Key', _API_KEY);
   }
   return fetch(url, { ...options, headers });
 }

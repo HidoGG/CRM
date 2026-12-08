@@ -8,7 +8,7 @@ CRM personal de Gabriel Hidalgo para su búsqueda laboral en Oil & Gas / industr
 
 - **Backend**: FastAPI + uvicorn + SQLModel + psycopg3 + APScheduler. Carpeta `backend/`.
 - **Frontend**: React + Vite + TanStack Query. Carpeta `frontend/`.
-- **DB**: Supabase PostgreSQL vía pgBouncer puerto **6543 (transaction mode)**. Migraciones con Alembic (`backend/migrations/versions/`, cadena lineal, última: `0018_derivations_company_domains.py`).
+- **DB**: Supabase PostgreSQL vía pgBouncer puerto **6543 (transaction mode)**. Migraciones con Alembic (`backend/migrations/versions/`, cadena lineal, última: `0019_lock_public_tables.py`).
 - **Env vars** en `backend/.env`: `DATABASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `PORT`. dotenv se carga al tope de `server.py`.
 - Correr local: backend `python server.py` dentro de `backend/` (venv activo); frontend `npm run dev` dentro de `frontend/` (puerto 5173).
 
@@ -26,7 +26,8 @@ Otras advertencias operativas:
 - **Probar en local**: `backend/.env` apunta a la base y al Storage de PRODUCCIÓN. Con `DISABLE_SCHEDULER=1` el backend local no arranca las tareas automáticas (no manda mails), pero las migraciones igual corren contra la base a la que apunte `DATABASE_URL`, y subir/borrar CVs toca el Storage real. Para probar migraciones, usar una base de copia (y sus propias claves de Storage). **Nunca usar `gmail_service` desde local** (`_build_service`, `auth_check`…): sin el `CRM_API_KEY` de producción el permiso no se descifra (desde nov-2026 ya no se borra, pero igual no anda). Para ver mails de ejemplo, usar el conector de Gmail de Claude.
 - Nunca romper la cadena de migraciones Alembic (una sola head; los deploys fallan con exit status 3 si hay heads múltiples).
 - Si una ruta FastAPI usa `UploadFile` o `Form`, `python-multipart` debe estar en `requirements.txt`.
-- Seguridad ya implementada: middleware de API key, CORS restringido a Vercel.
+- **Seguridad** (`modules/auth.py`): la web entra SOLO con sesión de Supabase (login) de un mail de `ALLOWED_EMAILS`; sin esa lista no entra ninguna sesión. `X-API-Key` = `CRM_API_KEY` es SOLO para pg_cron (servidor a servidor, secreto en Supabase Vault `crm_api_key`): **nunca** en el frontend ni en una variable `VITE_` (todo lo `VITE_` queda público). El permiso de Gmail se cifra con `GMAIL_TOKEN_KEY` (si falta, con `CRM_API_KEY`, como antes): cambiar `CRM_API_KEY` no desconecta Gmail siempre que `GMAIL_TOKEN_KEY` esté definida. Desde 0019 todas las tablas de `public` tienen RLS sin políticas y sin permisos para `anon`/`authenticated` (la anon key de la web no lee nada); el backend entra como `postgres` (BYPASSRLS). Tabla nueva → no darle permisos a anon. CORS restringido a Vercel.
+- **Respaldo**: `backend/.venv/Scripts/python.exe tools/backup_db.py` (solo lectura) → `respaldos/<fecha>/` (en .gitignore, tiene datos personales). Hacerlo antes de migraciones o limpiezas de datos.
 
 ## Dominio / lógica de negocio
 

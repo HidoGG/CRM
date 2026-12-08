@@ -29,7 +29,7 @@ MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 import modules.crm_service as crm_service
 import modules.engagement_service as engagement_service
 import modules.ocr_service as ocr_service
-from modules import schemas
+from modules import auth, schemas
 from modules.crm_service import ServiceError
 from sqlalchemy import text
 from sqlmodel import Session
@@ -40,34 +40,14 @@ _scheduler = BackgroundScheduler()
 # Paths that bypass auth (Google OAuth callback + health check)
 _AUTH_EXEMPT = {"/health", "/gmail/callback"}
 
-# API key leída una sola vez al iniciar. Si no está definida, auth desactivada (dev local).
-_CRM_API_KEY = os.getenv("CRM_API_KEY", "").strip()
-
-# JWT de Supabase Auth (opcional). Si está definido, se aceptan tokens Bearer
-# emitidos por Supabase además de la API key. Ver docs/seguridad.md.
-_SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "").strip()
-
-if not _CRM_API_KEY and not _SUPABASE_JWT_SECRET:
+# Quién puede entrar: ver modules/auth.py (sesión de Supabase con mail permitido
+# para la web; X-API-Key solo para la tarea de pg_cron, servidor a servidor).
+if not auth.auth_configured():
     print("⚠️  ADVERTENCIA DE SEGURIDAD: No hay autenticación configurada.")
     print("    Todos los endpoints son accesibles sin credenciales.")
-    print("    Configurá CRM_API_KEY o SUPABASE_JWT_SECRET en producción.")
-
-
-def _verify_supabase_jwt(token: str) -> bool:
-    """Verifica un access token de Supabase Auth (HS256, aud='authenticated')."""
-    if not _SUPABASE_JWT_SECRET:
-        return False
-    try:
-        import jwt as pyjwt
-        pyjwt.decode(
-            token,
-            _SUPABASE_JWT_SECRET,
-            algorithms=["HS256"],
-            audience="authenticated",
-        )
-        return True
-    except Exception:
-        return False
+    print("    Configurá CRM_API_KEY y ALLOWED_EMAILS (+ SUPABASE_URL) en producción.")
+elif not auth.sessions_enabled():
+    print("⚠️  Login de la web apagado: falta ALLOWED_EMAILS o SUPABASE_URL/SUPABASE_JWT_SECRET.")
 
 
 @asynccontextmanager
@@ -212,7 +192,8 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 # ---------------------------------------------------------------------------
-# Middleware de autenticación: API key (X-API-Key) o JWT Supabase (Bearer).
+# Middleware de autenticación: sesión de Supabase de un mail permitido (Bearer)
+# o X-API-Key (solo pg_cron).
 # Se agrega DESPUÉS de CORSMiddleware, por lo que corre como capa exterior.
 # OPTIONS (preflight CORS) y las rutas exentas pasan sin validación.
 # ---------------------------------------------------------------------------
@@ -221,20 +202,15 @@ async def auth_middleware(request: Request, call_next):
     if request.method == "OPTIONS" or request.url.path in _AUTH_EXEMPT:
         return await call_next(request)
 
-    # Sin key ni JWT configurados (entorno local sin .env): auth desactivada
-    if not _CRM_API_KEY and not _SUPABASE_JWT_SECRET:
+    # Sin ninguna credencial configurada (entorno local sin .env): auth desactivada
+    if not auth.auth_configured():
         return await call_next(request)
 
-    provided_key = request.headers.get("X-API-Key", "")
-    if (
-        _CRM_API_KEY
-        and provided_key
-        and secrets.compare_digest(provided_key, _CRM_API_KEY)
-    ):
+    if auth.api_key_ok(request.headers.get("X-API-Key", "")):
         return await call_next(request)
 
     auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and _verify_supabase_jwt(auth_header[7:]):
+    if auth_header.startswith("Bearer ") and auth.session_allowed(auth_header[7:]):
         return await call_next(request)
 
     return JSONResponse(

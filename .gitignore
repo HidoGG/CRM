@@ -21,3 +21,6 @@ backend/uploads/
 
 # Scripts temporales de verificación
 backend/tools_check_emails.py
+
+# Respaldos de la base (datos personales) — nunca versionar
+respaldos/
