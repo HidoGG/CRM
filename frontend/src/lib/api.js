@@ -13,13 +13,33 @@ export function setAccessToken(token) {
 /** Drop-in fetch que inyecta la sesión en todas las llamadas al backend.
  *  La web NUNCA manda la clave de la API (X-API-Key): todo lo que se compila
  *  acá queda público en el navegador. Esa clave es solo para pg_cron. */
-export function apiFetch(url, options = {}) {
+export async function apiFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   if (authEnabled && _accessToken) {
     headers.set('Authorization', `Bearer ${_accessToken}`);
   }
-  return fetch(url, { ...options, headers });
+  const request = () => fetch(url, { ...options, headers });
+  try {
+    return await request();
+  } catch (err) {
+    // "Failed to fetch": casi siempre Render despertando (o un corte de red).
+    // Se reintenta UNA vez, salvo los POST (buscar, mandar un mail…): repetirlos
+    // podría hacer la acción dos veces.
+    if (err?.name === 'AbortError') throw err;
+    const method = (options.method || 'GET').toUpperCase();
+    if (method !== 'POST') {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      try {
+        return await request();
+      } catch { /* sigue abajo con el mensaje claro */ }
+    }
+    throw new Error(SERVER_WAKING_MESSAGE);
+  }
 }
+
+const RETRY_DELAY_MS = 3000;
+export const SERVER_WAKING_MESSAGE =
+  'El servidor está arrancando (o se cortó la conexión). Probá de nuevo en unos segundos.';
 
 export async function getJson(path) {
   const res = await apiFetch(`${API_BASE}${path}`);
