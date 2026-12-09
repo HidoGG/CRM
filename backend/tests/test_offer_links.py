@@ -106,3 +106,28 @@ def test_vencido_guarda_el_link_viejo(monkeypatch):
 
 def test_sin_link():
     assert ol.assess(None, "x")["link_status"] == SIN_CONFIRMAR
+
+
+BUMERAN_BPOMA = "https://www.bumeran.com.ar/empleos/enganchadores-bpoma-1116827047.html"
+
+
+@pytest.mark.parametrize("live", [
+    (SIN_CONFIRMAR, "El portal no deja verificar el link (responde 403)."),
+    (SIN_CONFIRMAR, "La página no se puede leer sin navegador: no se pudo verificar."),
+])
+def test_bumeran_sin_verificar_y_sin_google_no_guarda_el_link(monkeypatch, live):
+    # Caso real dic. 2026: "Enganchadores – BPOMA", 403 al verificar y 404 al abrirlo.
+    monkeypatch.setattr(ol, "check_live", lambda url, title: live)
+    r = ol.assess(BUMERAN_BPOMA, "Enganchadores")
+    assert (r["url"], r["url_previous"], r["link_status"]) == (None, BUMERAN_BPOMA, SIN_CONFIRMAR)
+
+
+def test_bumeran_con_google_se_guarda():
+    r = ol.assess(BUMERAN_BPOMA, "Enganchadores", google_verified=True, live=False)
+    assert (r["url"], r["link_status"]) == (BUMERAN_BPOMA, CONFIRMADO)
+
+
+def test_otro_portal_sin_verificar_conserva_el_link(monkeypatch):
+    monkeypatch.setattr(ol, "check_live", lambda url, title: (SIN_CONFIRMAR, "responde 403"))
+    r = ol.assess(CT_CHOKE, "Operador de Choke MPD")
+    assert (r["url"], r["link_status"]) == (CT_CHOKE, SIN_CONFIRMAR)
