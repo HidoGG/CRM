@@ -179,3 +179,72 @@ def test_solo_etiquetas_de_alertas():
     assert not ga.is_alert_label("Búsqueda laboral/Respuestas/Automáticas")
     assert not ga.is_alert_label("Búsqueda laboral/Postulaciones")
     assert not ga.is_alert_label("INBOX")
+
+
+# ── Tanda 3: casos reales de dic. 2026 ──────────────────────────────────────
+
+BUMERAN_NUEVO = """
+<a href="https://delivery.bumeran.com/X?id=1=DDD">
+  <div>Nuevo</div><div>Publicado ayer</div><div>Operario de Logistica en San Justo</div>
+  <div>ADECCO RECURSOS HUMANOS ARGENTINA SA</div><div>San Justo, Buenos Aires</div>
+  <div>Full-time</div><div>Presencial</div><div>Apto discapacidad</div><span>Postularme</span>
+</a>
+"""
+
+
+def test_bumeran_la_etiqueta_nuevo_no_es_el_puesto():
+    # Caso #44: quedaba título "Nuevo" y empresa "Operario de Logistica en San Justo"
+    [o] = ga.parse_bumeran(BUMERAN_NUEVO)
+    assert o["title"] == "Operario de Logistica en San Justo"
+    assert o["company"] == "ADECCO RECURSOS HUMANOS ARGENTINA SA"
+    assert o["location"] == "San Justo, Buenos Aires"
+    assert o["posted_text"] == "Publicado ayer"
+    assert ga.in_zone(o["location"], o["title"]) is False
+
+
+def test_halliburton_formatos_de_dic_2026():
+    # #32: el puesto quedaba en el lugar ("Neuquen: Field Professional II MWD")
+    assert ga._split_halliburton(
+        "Argentina - Neuquen: Field Professional II MWD - Sperry Drilling - Neuquen, Q, AR, 8300"
+    ) == ("Field Professional II MWD - Sperry Drilling", "Neuquen, Neuquén")
+    # #33: sin "Argentina -" adelante → el lugar quedaba pegado al puesto
+    assert ga._split_halliburton(
+        "BD10-ESG-Fld Svc Rep-Fluid Perf III - Neuquen, Q, AR, 8300"
+    ) == ("BD10-ESG-Fld Svc Rep-Fluid Perf III", "Neuquen, Neuquén")
+    assert ga._split_halliburton(
+        "Argentina - Neuquen - Drilling Fluids Engineer - Baroid - Neuquen, Q, AR, 8300"
+    ) == ("Drilling Fluids Engineer - Baroid", "Neuquen, Neuquén")
+
+
+INDEED_PEGADO = """
+<a href="https://cts.indeed.com/v3/AAA"><span>INSPECTOR CALIDAD</span></a>
+<div>YPF · Neuquén, Neuquén</div><div>Vista previa</div>
+"""
+
+
+def test_indeed_saca_la_empresa_pegada_al_lugar():
+    # #27, #29, #34, #43: lugar "YPF · Neuquén, Neuquén"
+    [o] = ga.parse_indeed(INDEED_PEGADO, "INSPECTOR CALIDAD en YPF")
+    assert o["location"] == "Neuquén, Neuquén"
+    assert ga.clean_location("Weatherford · Neuquén, Neuquén") == "Neuquén, Neuquén"
+    assert ga.clean_location("Plottier, Neuquén") == "Plottier, Neuquén"
+
+
+def test_zona_mira_el_puesto_si_no_hay_lugar():
+    assert ga.in_zone("", "Operario de Logistica en San Justo") is False
+    assert ga.in_zone("", "Preparador de pedidos Centro de Distribucion Isidro Casanova") is False
+    assert ga.in_zone("", "Operario Zona Berazategui") is False
+    assert ga.in_zone("", "Operador en San Martín de los Andes") is True
+    assert ga.in_zone("", "Field Operator") is None
+
+
+def test_palabras_clave_nuevas():
+    # #29 TRS quedaba con 0 coincidencias
+    hits = ga.keyword_hits("Field Operador 2 - Tubular Running Services")
+    assert "operador de campo" in hits and "tubulares" in hits
+    assert "tubulares" in ga.keyword_hits("Field Operador 2 - TRS (Servicios de Bajada de Tubulares en Boca de Pozo)")
+    assert "flowback" in ga.keyword_hits("Operador de Servicios Especiales - Flowback y Well Testing")
+    assert "MWD / DD" in ga.keyword_hits("Field Professional II MWD - Sperry Drilling")
+    assert "enganchador" in ga.keyword_hits("Enganchador de perforación")
+    assert ga.keyword_hits("Técnico de Laboratorio") == ["técnico"]
+    assert ga.keyword_hits("Operarias de limpieza") == []
