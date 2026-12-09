@@ -21,7 +21,8 @@ def test_respaldo_inventado_o_del_aviso_pasa_a_confirmar():
         "Inglés avanzado",  # formato viejo, sin respaldo
     ])
     assert meets == []
-    assert confirm == ["Licencia profesional D2", "Manejo de autoelevador", "Well Control vigente",
+    # "vigente" se saca (los cursos no vencen) y el punto igual queda "a confirmar"
+    assert confirm == ["Licencia profesional D2", "Manejo de autoelevador", "Well Control",
                        "Disponibilidad", "Inglés avanzado"]
 
 

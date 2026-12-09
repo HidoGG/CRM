@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import google.generativeai as genai
 from sqlmodel import Session, text
 
+from modules import profile_claims
 from modules.database import engine, now_utc
 from modules.gabriel_profile import GABRIEL_PROFILE
 
@@ -172,10 +173,24 @@ Incluí estas palabras exactas en el CV y el email para pasar los filtros autom�
 6. NUNCA inventes ni exageres datos, logros, certificaciones o experiencia de Gabriel que no
    estén en su perfil real de arriba. No copies frases textuales del aviso como si fueran su
    experiencia. Evaluá el encaje con honestidad — si es Medio o Bajo, decilo así, no lo
-   infles a Alto para quedar bien."""
+   infles a Alto para quedar bien.
+
+7. CERTIFICACIONES: solo las que figuran en el perfil de arriba, con su nombre. Son cursos
+   APROBADOS que no vencen: NUNCA digas que están "vigentes", "al día", "renovados" ni
+   "actualizados" (ni en el análisis, ni en el email, ni en el CV). Lo único vigente es la
+   licencia B1. Si el aviso pide un curso o certificación que el perfil no tiene (ej. IWCF,
+   H2S Alive, manejo defensivo, ATS) o lo pide "vigente", decí que NO figura en su perfil y que
+   lo tiene que confirmar él; nunca digas "tenés todas las certificaciones requeridas" si alguna
+   no está en el perfil. Un sistema automático revisa tu respuesta y marca lo que no cumpla."""
 
 
 # ── Tool (función Python — Gemini extrae el schema automáticamente) ───────────
+
+def _clean_email_body(body: str | None) -> str:
+    """strip_validity línea por línea (respeta los saltos de línea del mail)."""
+    return "\n".join(profile_claims.strip_validity(line) if line.strip() else line
+                     for line in (body or "").split("\n"))
+
 
 def _make_guardar_resumen(session_id: int):
     """Crea la función tool con session_id capturado en el closure."""
@@ -230,8 +245,9 @@ def _make_guardar_resumen(session_id: int):
                     "empresa":    empresa,
                     "cargo":      cargo,
                     "resumen":    resumen_requisitos,
-                    "asunto":     asunto_email,
-                    "cuerpo":     cuerpo_email,
+                    # El mail sale con el nombre de Gabriel: sin "cursos vigentes" (control sin IA).
+                    "asunto":     profile_claims.strip_validity(asunto_email),
+                    "cuerpo":     _clean_email_body(cuerpo_email),
                     "keywords":   keywords_ats,
                     "detalle":    detalle_aviso,
                     "now":        now_utc(),
@@ -293,14 +309,16 @@ async def run_chat(
     # Bucle de agentic loop: continuar mientras Gemini quiera llamar funciones
     response = chat.send_message(parts)
 
+    saved_email_body = ""
     while True:
         # Revisar si hay function calls
         fn_calls = [p.function_call for p in response.parts if p.function_call.name]
 
         if not fn_calls:
-            # Sin function calls → extraer texto y devolver
+            # Sin function calls → extraer texto y devolver (+ control automático sin IA)
             text_parts = [p.text for p in response.parts if hasattr(p, "text") and p.text]
-            return "\n".join(text_parts).strip() or "Sin respuesta del agente."
+            reply = "\n".join(text_parts).strip() or "Sin respuesta del agente."
+            return reply + profile_claims.assistant_notes(reply, saved_email_body)
 
         # Ejecutar todas las function calls
         fn_responses = []
@@ -308,6 +326,7 @@ async def run_chat(
             args = dict(fn_call.args)
             if fn_call.name == "guardar_resumen":
                 result = guardar_resumen_fn(**args)
+                saved_email_body = str(args.get("cuerpo_email") or "")
             else:
                 result = f"Función '{fn_call.name}' no reconocida."
 

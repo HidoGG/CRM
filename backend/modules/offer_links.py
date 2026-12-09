@@ -213,7 +213,26 @@ def assess(url: str | None, offer_title: str, google_verified: bool = False,
     status, note = check_live(url, offer_title)
     if status == VENCIDO:
         return {"url": None, "url_previous": url, "link_status": VENCIDO, "link_note": note}
+    if status != CONFIRMADO and is_unverifiable_portal(url):
+        # Bumeran / ZonaJobs bloquean la verificación (403 o página vacía) y la IA
+        # suele "armar" links con números que no existen (dic. 2026: …-1116827047.html
+        # daba 404). Si Google tampoco usó esa página, no se guarda: solo "Buscar en Google".
+        return {"url": None, "url_previous": url, "link_status": SIN_CONFIRMAR,
+                "link_note": "Bumeran/ZonaJobs no dejan verificar el link y Google no usó esa "
+                             "página: puede no existir. Buscalo en Google."}
     return {"url": url, "url_previous": None, "link_status": status, "link_note": note}
+
+
+_UNVERIFIABLE_PORTALS = ("bumeran.com.ar", "bumeran.com", "zonajobs.com.ar")
+
+
+def is_unverifiable_portal(url: str | None) -> bool:
+    """Portales que arman la página en el navegador y bloquean su API."""
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == d or host.endswith("." + d) for d in _UNVERIFIABLE_PORTALS)
 
 
 def assess_many(items: list[tuple[str | None, str, bool]]) -> list[dict]:

@@ -29,7 +29,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from modules.database import engine, now_utc, row_to_dict
-from modules import offer_links, offer_text
+from modules import offer_links, offer_text, profile_claims
 from modules.gabriel_profile import GABRIEL_PROFILE
 
 _MODEL_NAME = os.getenv("JOB_SEARCH_GEMINI_MODEL") or os.getenv("CAREER_GEMINI_MODEL", "gemini-3.5-flash")
@@ -115,7 +115,10 @@ del perfil que lo respalda. Un sistema automático verifica esa copia: si no est
 el punto se descarta. Nunca uses como respaldo el texto del aviso ni lo que "suele" tener un
 técnico. Si el aviso pide algo que el perfil NO menciona (ni a favor ni en contra), va en
 "a_confirmar", no en "cumple" ni en "no_cumple". "no_cumple" es para lo que el perfil
-claramente no tiene (ej. años de experiencia que no alcanza, título de ingeniero). Nunca digas que su categoría o puesto fue
+claramente no tiene (ej. años de experiencia que no alcanza, título de ingeniero).
+Los cursos de Gabriel son APROBADOS y no vencen: nunca digas "vigente", "al día", "renovado" ni
+"actualizado" de un curso o certificación (ni en "cumple" ni en "razon"). Lo único "vigente" es
+la licencia B1. Si el aviso pide un curso "vigente", poné el curso en "a_confirmar". Nunca digas que su categoría o puesto fue
 "Enganchador" (era Peón Práctico Cat. IV habilitado, cubriendo el puesto) ni que fue técnico
 hidráulico o de mantenimiento en Fluodinámica (fue Vendedor Técnico).
 
@@ -282,28 +285,42 @@ def _as_lines(value) -> str:
 
 
 CONFIRM_PREFIX = "A confirmar: "
-_PROFILE_PLAIN = f" {offer_text.plain(GABRIEL_PROFILE)} "
 
 
 def verify_meets(raw) -> tuple[list[str], list[str]]:
-    """Control SIN IA de los "cumple": cada punto tiene que traer una copia textual
-    del perfil (dato_del_perfil) que exista de verdad en GABRIEL_PROFILE.
+    """Control SIN IA de los "cumple" (reglas en profile_claims):
 
-    Devuelve (cumple verificados, a confirmar). Lo que no trae respaldo, o trae
-    uno que no está en el perfil, pasa a "a confirmar": nunca se muestra como ✅.
+    1. La cita (dato_del_perfil) tiene que estar textual en el perfil.
+    2. El requisito no puede nombrar certificaciones / habilidades que no están
+       en el perfil (ej. "permisos ATS", "IWCF"), aunque la cita sea real.
+    3. Se saca "vigente", "al día", "renovado"… (los cursos no vencen; solo la
+       licencia B1 puede decir "vigente").
+
+    Devuelve (cumple verificados, a confirmar): lo que no pasa nunca se muestra como ✅.
     """
     meets, to_confirm = [], []
     for entry in raw if isinstance(raw, list) else ([raw] if raw else []):
         if isinstance(entry, dict):
             req = str(entry.get("requisito") or "").strip()
-            quote = offer_text.plain(str(entry.get("dato_del_perfil") or ""))
+            quote = str(entry.get("dato_del_perfil") or "")
         else:  # formato viejo (texto suelto): no trae respaldo
             req, quote = str(entry or "").strip(), ""
+        req = profile_claims.strip_validity(req)
         if not req:
             continue
-        backed = len(quote.split()) >= 2 and f" {quote} " in _PROFILE_PLAIN
+        backed = profile_claims.is_backed(quote) and not profile_claims.unbacked_terms(req)
         (meets if backed else to_confirm).append(req)
     return meets, to_confirm
+
+
+def verify_reason(reason: str | None) -> str:
+    """El motivo (📌) con las mismas reglas: sin "vigente" y con aviso si nombra
+    algo que no está en el perfil."""
+    text_ = profile_claims.strip_validity(reason)
+    missing = profile_claims.unbacked_terms(text_, skip_lacks=True)
+    if missing:
+        text_ += f" (⚠ menciona {', '.join(missing)}, que no está en tu perfil: a confirmar)"
+    return text_
 
 
 def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] | None = None,
@@ -341,7 +358,7 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
         "score": score,
         "meets": _as_lines(meets)[:2000],
         "gaps": _as_lines(gaps)[:2000],
-        "reason": str(item.get("razon") or "").strip()[:500],
+        "reason": verify_reason(str(item.get("razon") or "").strip())[:500],
         "cv_recommended": cv_name,
         "cv_file_id": cv_id,
         "aviso_summary": str(item.get("resumen_aviso") or "").strip()[:3000],

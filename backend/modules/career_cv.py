@@ -257,6 +257,18 @@ def _deterministic_issues(cv_text: str, empresa: str, notas: str = "") -> list[s
     bad_hours = sorted({h for h in re.findall(r"(\d+)\s*hs", cv_text) if h not in ref_hours}, key=int)
     if bad_hours:
         issues.append(f"Cargas horarias que no están en el perfil: {', '.join(h + ' hs' for h in bad_hours)}.")
+
+    # Cursos "vigentes" y certificaciones que no están en el perfil (mismo control
+    # que Búsquedas y el Asistente: modules/profile_claims).
+    from modules import profile_claims
+    validity = profile_claims.validity_claims(cv_text)
+    if validity:
+        issues.append(f"Dice «{validity[0]}» de un curso: los cursos son aprobados y no vencen. "
+                      "Sacá esa palabra (solo la licencia B1 puede decir vigente).")
+    unbacked = [t for t in profile_claims.unbacked_terms(cv_text)
+                if t.lower() not in (notas or "").lower()]
+    if unbacked:
+        issues.append(f"Menciona {', '.join(unbacked)}, que no está en el perfil real. Sacalo.")
     return issues
 
 
