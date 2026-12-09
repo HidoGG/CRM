@@ -17,6 +17,7 @@ import {
   getCareerMessageImageUrl,
 } from '../lib/api';
 import { useCareerSessions, useCvFiles } from '../lib/queries';
+import { suggestedCvFor } from '../lib/jobOffers';
 import { formatDate } from '../lib/utils';
 
 // ── Íconos ────────────────────────────────────────────────────────────────────
@@ -297,9 +298,12 @@ function GmailSendButton({ sessionId, messageContent, hasCv, emailSubject, email
 
   useEffect(() => {
     if (!hasCv && cvs.length > 0 && !selectedCvId) {
-      setSelectedCvId(String(cvs[0].id));
+      // Si el chat vino de Búsquedas, arranca con el CV que sugirió la búsqueda.
+      const suggested = suggestedCvFor(sessionId);
+      const match = suggested && cvs.find((c) => String(c.id) === suggested);
+      setSelectedCvId(String(match ? match.id : cvs[0].id));
     }
-  }, [cvs, selectedCvId, hasCv]);
+  }, [cvs, selectedCvId, hasCv, sessionId]);
 
   // Si el chat regenera el análisis (nuevo asunto/cuerpo guardado), reflejarlo
   // acá salvo que el usuario esté editando en ese momento.

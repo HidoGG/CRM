@@ -73,6 +73,7 @@ export function buildAnalyzeMessage(offer) {
         : `Link (sin confirmar, puede no existir): ${offer.url}`)
       : null,
     offer.posted_text ? `Publicado: ${offer.posted_text}` : null,
+    offer.cv_recommended ? `CV sugerido por la búsqueda: ${offer.cv_recommended}` : null,
   ].filter((l) => l !== null);
   if (offer.aviso_summary) {
     lines.push('', 'Lo que pide el aviso (resumen de la búsqueda en Google):', offer.aviso_summary);
@@ -96,9 +97,24 @@ export async function prepareAssistantSession(offer) {
     throw new Error('Esta oferta salió de un mail de Gmail: no se manda al Asistente IA.');
   }
   if (offer.career_session_id) {
+    rememberSuggestedCv(offer.career_session_id, offer.cv_file_id);
     return { openSessionId: offer.career_session_id };
   }
   const { id } = await createCareerSession();
   await updateJobOffer(offer.id, { career_session_id: id });
+  rememberSuggestedCv(id, offer.cv_file_id);
   return { openSessionId: id, autoMessage: buildAnalyzeMessage(offer) };
+}
+
+// CV que sugirió la búsqueda para ese chat: el Asistente lo deja elegido al mandar el mail.
+const suggestedCvKey = (sessionId) => `careerSuggestedCv:${sessionId}`;
+
+function rememberSuggestedCv(sessionId, cvFileId) {
+  if (!sessionId || !cvFileId) return;
+  try { localStorage.setItem(suggestedCvKey(sessionId), String(cvFileId)); } catch { /* sin almacenamiento */ }
+}
+
+export function suggestedCvFor(sessionId) {
+  if (!sessionId) return null;
+  try { return localStorage.getItem(suggestedCvKey(sessionId)); } catch { return null; }
 }
