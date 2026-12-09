@@ -22,7 +22,6 @@ import json
 import os
 import re
 import threading
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
@@ -30,7 +29,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from modules.database import engine, now_utc, row_to_dict
-from modules import offer_links
+from modules import offer_links, offer_text
 from modules.gabriel_profile import GABRIEL_PROFILE
 
 _MODEL_NAME = os.getenv("JOB_SEARCH_GEMINI_MODEL") or os.getenv("CAREER_GEMINI_MODEL", "gemini-3.5-flash")
@@ -143,17 +142,17 @@ def _normalize_text(value: str | None) -> str:
 
 def _plain(value: str | None) -> str:
     """Minúsculas, sin acentos ni signos, espacios simples. "Operario/a" → "operario"."""
-    decomposed = unicodedata.normalize("NFKD", value or "")
-    no_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
-    no_gender = re.sub(r"(?<=[a-z])\s*/\s*(?:a|o|as|os|e|es)\b", "", no_accents)
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", no_gender)).strip()
+    return offer_text.plain(value)
 
 
 def dedupe_key(company: str | None, title: str | None) -> str:
     """'helmerich|enganchador de perforacion' — tolera "Helmerich & Payne (H&P)" vs
-    "Helmerich & Payne", acentos y mayúsculas. Debe coincidir con la migración 0014."""
+    "Helmerich & Payne", acentos y mayúsculas. El puesto va "pelado"
+    (offer_text.core_title): sin paréntesis, sin el lugar y con las siglas
+    desarrolladas, así "Operario de Taller" y "Operario de Taller Plottier,
+    Neuquén" de la misma empresa son la misma oferta."""
     company_words = _plain(re.sub(r"\(.*?\)", " ", company or "")).split()
-    return f"{company_words[0] if company_words else ''}|{_plain(title)}"
+    return f"{company_words[0] if company_words else ''}|{offer_text.core_title(title)}"
 
 
 _TRACKING_PARAMS = re.compile(r"^(utm_.*|fbclid|gclid|refid|trackingid|ref|src|from|position|pagenum|trk.*)$", re.I)

@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from sqlalchemy import text
 from sqlmodel import Session
 
+from modules import offer_text
 from modules.database import engine, now_utc
 
 ALERT_LABEL_PREFIX = "Búsqueda laboral/Alertas"
@@ -52,8 +53,7 @@ def _clean(value: str | None) -> str:
 
 
 def _plain(value: str | None) -> str:
-    from modules.job_search import _plain as plain  # misma normalización que la deduplicación
-    return plain(value)
+    return offer_text.plain(value)  # misma normalización que la deduplicación
 
 
 # ── HTML → lista de piezas (links y textos) ──────────────────────────────────
@@ -144,28 +144,42 @@ def _looks_location(value: str) -> bool:
 # ── Parsers por portal (funciones puras: HTML → ofertas) ────────────────────
 # Cada oferta: {"title", "company", "location", "url", "posted_text"}
 
+def clean_location(value: str | None) -> str:
+    """"YPF · Neuquén, Neuquén" → "Neuquén, Neuquén" (Indeed pega la empresa adelante)."""
+    return re.split(r"\s+[·•|]\s+", _clean(value))[-1].strip()
+
+
 def _offer(title, company="", location="", url=None, posted_text="") -> dict:
     return {
         "title": _clean(title)[:300],
         "company": (_clean(company) or "Confidencial")[:200],
-        "location": _clean(location)[:200],
+        "location": clean_location(location)[:200],
         "url": url or None,
         "posted_text": _clean(posted_text)[:100],
     }
 
 
 _BUMERAN_CTA = {"postularme", "postulación rápida", "postulacion rapida"}
+# Etiquetas que Bumeran pone ARRIBA de "Publicado…" (no son el puesto).
+_BUMERAN_BADGES = {"nuevo", "nueva", "destacado", "destacada", "urgente", "patrocinado",
+                   "recomendado", "postulado", "visto"}
 
 
 def parse_bumeran(html: str, subject: str = "") -> list[dict]:
-    """Cada aviso es un link que envuelve: Publicado…, puesto, empresa, lugar,
-    jornada, modalidad… y el botón "Postularme" / "Postulación rápida"."""
+    """Cada aviso es un link que envuelve: [Nuevo], Publicado…, puesto, empresa,
+    lugar, jornada, modalidad… y el botón "Postularme" / "Postulación rápida".
+
+    El puesto es lo primero DESPUÉS de "Publicado…": las etiquetas como "Nuevo"
+    van antes y no se toman como puesto."""
     offers = []
     for a in _tokenize(html).anchors:
         if not any(t.lower() in _BUMERAN_CTA for t in a.texts):
             continue
-        posted = next((t for t in a.texts if t.lower().startswith("publicado")), "")
-        rest = [t for t in a.texts if t.lower() not in _BUMERAN_CTA and t != posted]
+        posted_idx = next((i for i, t in enumerate(a.texts) if t.lower().startswith("publicado")), None)
+        posted = a.texts[posted_idx] if posted_idx is not None else ""
+        after = a.texts[posted_idx + 1:] if posted_idx is not None else a.texts
+        rest = [t for t in after
+                if t.lower() not in _BUMERAN_CTA and _plain(t) not in _BUMERAN_BADGES]
         if not rest:
             continue
         title = rest[0]
@@ -186,21 +200,45 @@ _AR_PROVINCE_CODE = {
 }
 
 
+_HAL_TAIL = re.compile(r"^(?P<city>[^,]+),\s*(?P<prov>[A-Z]{1,2}),\s*AR\b")
+
+
+def _split_halliburton(label: str) -> tuple[str, str]:
+    """Texto del link → (puesto, lugar). Formatos vistos (dic. 2026):
+
+    "Argentina - Neuquén - Wireline Engineer Sr - Wireline and Perforating - Neuquen, Q, AR, 8300"
+    "Argentina - Neuquen: Field Professional II MWD - Sperry Drilling - Neuquen, Q, AR, 8300"
+    "BD10-ESG-Fld Svc Rep-Fluid Perf III - Neuquen, Q, AR, 8300"   (sin "Argentina -")
+    """
+    parts = [p.strip() for p in label.split(" - ") if p.strip()]
+    city, province = "", None
+    tail = _HAL_TAIL.match(parts[-1]) if parts else None
+    if tail and len(parts) >= 2:
+        parts = parts[:-1]
+        city = tail.group("city").strip()
+        province = _AR_PROVINCE_CODE.get(tail.group("prov").upper())
+    if parts and parts[0].lower() == "argentina":
+        parts = parts[1:]
+        if parts and ":" in parts[0]:
+            # "Neuquen: Field Professional II MWD" → ciudad + comienzo del puesto
+            head_city, head_title = (x.strip() for x in parts[0].split(":", 1))
+            city = head_city or city
+            parts = ([head_title] if head_title else []) + parts[1:]
+        elif len(parts) >= 2 and (not city or _plain(parts[0]) == _plain(city)):
+            city = parts[0]  # tiene los acentos bien puestos ("Neuquén")
+            parts = parts[1:]
+    title = " - ".join(parts) or label
+    location = f"{city}, {province}" if city and province else city
+    return title, location
+
+
 def parse_halliburton(html: str, subject: str = "") -> list[dict]:
-    """Links con class "agentjoblink":
-    "Argentina - Neuquén - Wireline Engineer Sr - Wireline and Perforating - Neuquen, Q, AR, 8300"."""
+    """Links con class "agentjoblink" (formatos en _split_halliburton)."""
     offers = []
     for a in _tokenize(html).anchors:
         if "agentjoblink" not in (a.attrs.get("class") or "") or not a.texts:
             continue
-        label = " ".join(a.texts)
-        parts = [p.strip() for p in label.split(" - ")]
-        title, location = label, ""
-        if len(parts) >= 4 and parts[0].lower() == "argentina":
-            title = " - ".join(parts[2:-1])
-            tail = [p.strip() for p in parts[-1].split(",")]
-            province = _AR_PROVINCE_CODE.get(tail[1].upper()) if len(tail) >= 2 else None
-            location = f"{parts[1]}, {province}" if province else parts[1]
+        title, location = _split_halliburton(" ".join(a.texts))
         url = a.href if a.href.startswith("http") else None
         offers.append(_offer(title, "Halliburton", location, url))
     return offers
@@ -298,8 +336,11 @@ def parse_indeed(html: str, subject: str = "") -> list[dict]:
         following = tok.texts[a.end:a.end + 3]
         if following and company and _plain(following[0]) == _plain(company):
             following = following[1:]
-        if following and _looks_location(following[0]):
-            location = following[0]
+        if following:
+            # A veces viene junto: "YPF · Neuquén, Neuquén" → "Neuquén, Neuquén"
+            candidate = clean_location(following[0])
+            if _looks_location(candidate):
+                location = candidate
         break
     return [_offer(title, company, location, url)]
 
@@ -354,7 +395,44 @@ _KEYWORDS: tuple[tuple[str, str], ...] = (
     ("mantenimiento", r"\bmantenimiento\b|\bmaintenance\b"),
     ("instrumentación", r"\binstrument\w*"),
     ("automatización", r"\bautomatiz\w*|\bautomation\b"),
-    ("HSE", r"\bhse\b"),
+    ("HSE", r"\bhse\b|\bseguridad e higiene\b|\bhys\b|\bsafety\b"),
+    # Campo / pozo
+    ("operador de campo", r"\boperador(?:es)? de campo\b|\bfield (?:operat\w*|operador\w*|professional|"
+                          r"specialist|technician|service\w*)\b|\bfld svc\b"),
+    ("enganchador", r"\benganchador\w*|\bderrick\w*"),
+    ("boca de pozo", r"\bboca de pozo\b|\bwellhead\b"),
+    ("pozo", r"\bpozos?\b|\bwell\b"),
+    ("tubulares", r"\btubular\w*|\btrs\b|\bcasing\b"),
+    ("perforación", r"\bperforac\w*|\bdrilling\b|\bperforating\b"),
+    ("flowback", r"\bflow ?back\b"),
+    ("well testing", r"\bwell testing\b|\bensayo de pozo\w*"),
+    ("coiled tubing", r"\bcoiled? tubing\b"),
+    ("wireline", r"\bwireline\b|\bslickline\b"),
+    ("well control", r"\bwell control\b|\bcontrol de pozo\w*"),
+    ("choke / MPD", r"\bchoke\b|\bmpd\b|\bmanaged pressure\b"),
+    ("MWD / DD", r"\bmwd\b|\blwd\b|\bdd\b|\bdirectional\b|\bdireccional\b"),
+    ("fractura", r"\bfractur\w*|\bfrac\b|\bfracking\b|\bestimulacion\b|\bstimulation\b"),
+    ("cementación", r"\bcementac\w*|\bcementing\b"),
+    ("completación", r"\bcompletac\w*|\bcompletions?\b|\bterminacion\b"),
+    ("snubbing", r"\bsnubbing\b"),
+    ("fluidos", r"\bfluid\w*|\bbaroid\b"),
+    ("yacimiento", r"\byacimiento\w*|\boilfield\b|\bupstream\b"),
+    ("Vaca Muerta", r"\bvaca muerta\b"),
+    ("Añelo", r"\banelo\b"),
+    # Planta / mantenimiento
+    ("producción", r"\bproduccion\b|\bproduction\b"),
+    ("sala de control", r"\bsala de control\b|\bcontrol room\b"),
+    ("mecánica", r"\bmecanic\w*|\bmechanic\w*"),
+    ("electricidad", r"\belectric\w*|\belectromecanic\w*"),
+    ("compresión", r"\bcompres\w*"),
+    ("bombeo", r"\bbombeo\b|\bbombas?\b|\bpumps?\b|\bpumping\b"),
+    ("neumática", r"\bneumatic\w*|\bpneumatic\w*"),
+    ("válvulas", r"\bvalvul\w*|\bvalves?\b"),
+    ("ductos", r"\bductos?\b|\boleoducto\w*|\bgasoducto\w*|\bpipelines?\b"),
+    ("taller", r"\btaller\b|\bworkshop\b"),
+    ("técnico", r"\btecnic[oa]s?\b|\btechnician\b"),
+    ("inspección / calidad", r"\binspector\w*|\binspeccion\b|\bcalidad\b|\bqa ?qc\b"),
+    ("energía", r"\benergia\b|\benergy\b"),
 )
 
 
@@ -363,21 +441,13 @@ def keyword_hits(title: str | None) -> list[str]:
     return [name for name, pattern in _KEYWORDS if re.search(pattern, value)]
 
 
-_ZONE_WORDS = (
-    "neuquen", "rio negro", "anelo", "plottier", "centenario", "cutral co", "plaza huincul",
-    "rincon de los sauces", "zapala", "chos malal", "junin de los andes", "san martin de los andes",
-    "villa la angostura", "vaca muerta", "senillosa", "cipolletti", "allen", "general roca",
-    "gral roca", "villa regina", "catriel", "cinco saltos", "fernandez oro", "bariloche",
-    "viedma", "choele choel", "el bolson", "sierra grande", "san antonio oeste", "chichinales",
-)
+_ZONE_WORDS = offer_text.ZONE_WORDS
 
 
 def in_zone(location: str | None, title: str | None = "") -> bool | None:
-    """True = Neuquén / Río Negro; False = otra zona; None = no se sabe (se deja)."""
-    blob = f" {_plain(location)} {_plain(title)} "
-    if any(f" {w} " in blob for w in _ZONE_WORDS):
-        return True
-    return None if not _plain(location) else False
+    """True = Neuquén / Río Negro; False = otra zona; None = no se sabe (se deja).
+    Ver offer_text.in_zone (también mira si el puesto nombra otra ciudad)."""
+    return offer_text.in_zone(location, title)
 
 
 # ── Ajustes: etiquetas elegidas ──────────────────────────────────────────────

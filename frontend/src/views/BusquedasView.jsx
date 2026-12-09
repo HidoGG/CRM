@@ -208,7 +208,13 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
   }, [offers]);
 
   const [showGmailPanel, setShowGmailPanel] = useState(false);
-  const visible = offers.filter((o) => matchesScoreFilter(o, scoreFilter));
+  const [showNoHits, setShowNoHits] = useState(false);
+  const filtered = offers.filter((o) => matchesScoreFilter(o, scoreFilter));
+  // Ofertas de Gmail que no tienen ninguna palabra clave del perfil: van al final,
+  // plegadas, para que no tapen las que sí tienen que ver.
+  const noHits = filtered.filter((o) => isGmailOnly(o) && !(o.keyword_hits || []).length);
+  const withHits = filtered.filter((o) => !noHits.includes(o));
+  const visible = showNoHits ? [...withHits, ...noHits] : withHits;
   const scoreCounts = useMemo(() => {
     const c = { Todas: offers.length };
     for (const o of offers) {
@@ -313,7 +319,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
         </div>
       )}
 
-      {visible.length === 0 && !searching && (
+      {filtered.length === 0 && !searching && (
         <EmptyState
           text={offers.length === 0
             ? 'No hay resultados pendientes. Tocá "Buscar" para traer ofertas nuevas.'
@@ -339,6 +345,23 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
           </OfferCard>
         ))}
       </div>
+
+      {noHits.length > 0 && (
+        <button
+          type="button"
+          onClick={() => setShowNoHits((v) => !v)}
+          aria-expanded={showNoHits}
+          style={{
+            alignSelf: 'flex-start', fontSize: '0.84rem', fontWeight: 600, padding: '8px 14px',
+            borderRadius: 9, cursor: 'pointer', background: 'var(--surface-raised)',
+            color: 'var(--text-secondary)', border: '1px dashed var(--border)',
+          }}
+        >
+          {showNoHits
+            ? 'Ocultar las de Gmail sin coincidencias'
+            : `Mostrar ${plural(noHits.length, 'oferta de Gmail sin coincidencias', 'ofertas de Gmail sin coincidencias')} con tu perfil`}
+        </button>
+      )}
     </div>
   );
 }
@@ -351,13 +374,13 @@ function SearchSummary({ summary }) {
   const totalNew = (internet?.new || 0) + (gmail?.new || 0);
 
   const internetParts = [];
-  if (internet?.already_known) internetParts.push(`${internet.already_known} ya las conocías`);
+  if (internet?.already_known) internetParts.push(`${plural(internet.already_known, 'repetida', 'repetidas')} (ya estaban en tu lista, guardadas o descartadas)`);
   if (internet?.merged) internetParts.push(`${internet.merged} ya estaban por Gmail`);
   if (internet?.low_score) internetParts.push(`${internet.low_score} descartadas por nota baja (D/F)`);
   if (internet?.other_zone) internetParts.push(`${internet.other_zone} de otra zona`);
 
   const gmailParts = [];
-  if (gmail?.already_known) gmailParts.push(`${gmail.already_known} ya las conocías`);
+  if (gmail?.already_known) gmailParts.push(`${plural(gmail.already_known, 'repetida', 'repetidas')} (ya estaban en tu lista, guardadas o descartadas)`);
   if (gmail?.merged) gmailParts.push(`${gmail.merged} ya estaban por internet (quedó una sola tarjeta)`);
   if (gmail?.other_zone) gmailParts.push(`${gmail.other_zone} de otra zona`);
   if (gmail?.unreadable) gmailParts.push(`${plural(gmail.unreadable, 'mail no se pudo leer', 'mails no se pudieron leer')} (quedan con «Ver mail»)`);
