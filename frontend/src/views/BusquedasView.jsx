@@ -14,7 +14,7 @@ async function downloadCv(cvId, fileName) {
   a.click();
   URL.revokeObjectURL(blobUrl);
 }
-import { useGmailAlerts, useJobOffers } from '../lib/queries';
+import { useGmailAlerts, useJobOffers, useLastJobSearch } from '../lib/queries';
 import {
   APPLICATION_STATUS,
   APPLICATION_STATUS_LABEL,
@@ -28,9 +28,16 @@ import {
 } from '../lib/jobOffers';
 
 const TABS = [
-  { id: 'result', label: 'Resultados' },
-  { id: 'saved',  label: 'Mis postulaciones' },
+  { id: 'result',    label: 'Resultados' },
+  { id: 'saved',     label: 'Mis postulaciones' },
+  { id: 'dismissed', label: 'Descartadas' },
 ];
+
+const UNDO_SECONDS = 10;
+
+/** A dónde vuelve una descartada al restaurarla: si tenía postulación (o nota D/F,
+ *  que Resultados no muestra) va a "Mis postulaciones"; si no, a "Resultados". */
+const restoreTarget = (o) => (o.application_status || ['D', 'F'].includes(o.score) ? 'saved' : 'result');
 
 const SCORE_FILTERS = ['Todas', 'A', 'B', 'C', 'Gmail'];
 const isGmailOnly = (o) => o.ai_evaluated === false;
@@ -75,8 +82,13 @@ export function BusquedasView() {
   const [tab, setTab] = useState('result');
   const results = useJobOffers('result').data || [];
   const saved = useJobOffers('saved').data || [];
+  const dismissed = useJobOffers('dismissed').data || [];
   const [busyId, setBusyId] = useState(null);
   const [actionError, setActionError] = useState('');
+  const [undo, setUndo] = useState(null); // { offer, prevStatus, text }
+  const undoTimerRef = useRef(null);
+
+  useEffect(() => () => clearTimeout(undoTimerRef.current), []);
 
   const followUpCount = saved.filter((o) => o.follow_up_due).length;
 
@@ -90,11 +102,37 @@ export function BusquedasView() {
     try {
       await updateJobOffer(offer.id, patch);
       await refreshOffers();
+      return true;
     } catch (err) {
       setActionError(err.message);
+      return false;
     } finally {
       setBusyId(null);
     }
+  }
+
+  /** Descartar (o Quitar) con "Deshacer" durante unos segundos. */
+  async function dismissOffer(offer, text) {
+    const ok = await patchOffer(offer, { status: 'dismissed' });
+    if (!ok) return;
+    clearTimeout(undoTimerRef.current);
+    setUndo({ offer, prevStatus: offer.status, text });
+    undoTimerRef.current = setTimeout(() => setUndo(null), UNDO_SECONDS * 1000);
+  }
+
+  async function undoDismiss() {
+    if (!undo) return;
+    clearTimeout(undoTimerRef.current);
+    const { offer, prevStatus } = undo;
+    setUndo(null);
+    await patchOffer(offer, { status: prevStatus });
+  }
+
+  function removeSaved(offer) {
+    const ok = window.confirm(
+      `¿Quitar «${offer.title}» de Mis postulaciones?\n\nVa a "Descartadas" y la podés restaurar cuando quieras.`,
+    );
+    if (ok) dismissOffer(offer, `Quitaste «${offer.title}» de tus postulaciones.`);
   }
 
   async function openInAssistant(offer) {
@@ -110,7 +148,7 @@ export function BusquedasView() {
     }
   }
 
-  const tabCounts = { result: results.length, saved: saved.length };
+  const tabCounts = { result: results.length, saved: saved.length, dismissed: dismissed.length };
 
   return (
     <div className="flex flex-col gap-5">
@@ -169,21 +207,46 @@ export function BusquedasView() {
         </div>
       )}
 
-      {tab === 'result' ? (
+      {undo && (
+        <div
+          role="status"
+          style={{
+            display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '10px 14px', borderRadius: 10,
+            background: 'var(--surface-subtle)', color: 'var(--text-primary)', fontSize: '0.86rem',
+            border: '1px solid var(--border)',
+          }}
+        >
+          <span style={{ flex: 1, minWidth: 200 }}>{undo.text} Está en «Descartadas».</span>
+          <SmallButton variant="primary" onClick={undoDismiss} disabled={busyId === undo.offer.id}>
+            Deshacer
+          </SmallButton>
+        </div>
+      )}
+
+      {tab === 'result' && (
         <ResultsTab
           offers={results}
           busyId={busyId}
           onSave={(o) => patchOffer(o, { status: 'saved' })}
-          onDismiss={(o) => patchOffer(o, { status: 'dismissed' })}
+          onDismiss={(o) => dismissOffer(o, `Descartaste «${o.title}».`)}
           onAnalyze={openInAssistant}
           onSearched={refreshOffers}
         />
-      ) : (
+      )}
+      {tab === 'saved' && (
         <SavedTab
           offers={saved}
           busyId={busyId}
           onPatch={patchOffer}
+          onRemove={removeSaved}
           onAnalyze={openInAssistant}
+        />
+      )}
+      {tab === 'dismissed' && (
+        <DismissedTab
+          offers={dismissed}
+          busyId={busyId}
+          onRestore={(o) => patchOffer(o, { status: restoreTarget(o) })}
         />
       )}
     </div>
@@ -195,7 +258,11 @@ export function BusquedasView() {
 function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }) {
   const [searching, setSearching] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [summary, setSummary] = useState(null);
+  const [freshSummary, setFreshSummary] = useState(null);
+  // Si no buscaste en esta visita, se muestra el resumen guardado de la última búsqueda.
+  const savedSummary = useLastJobSearch().data?.summary || null;
+  const summary = freshSummary || savedSummary;
+  const setSummary = setFreshSummary;
   const [error, setError] = useState('');
   const [scoreFilter, setScoreFilter] = useState('Todas');
   const timerRef = useRef(null);
@@ -302,7 +369,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
         </div>
       )}
 
-      {summary && <SearchSummary summary={summary} />}
+      {summary && !searching && <SearchSummary summary={summary} saved={!freshSummary} />}
 
       {/* Filtro por nota */}
       {offers.length > 0 && (
@@ -329,7 +396,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
 
       <div style={{ display: 'grid', gap: 10 }}>
         {visible.map((offer) => (
-          <OfferCard key={offer.id} offer={offer} isNew={offer.search_run_at === lastRunAt && Boolean(summary)}>
+          <OfferCard key={offer.id} offer={offer} isNew={offer.search_run_at === lastRunAt && Boolean(freshSummary)}>
             <ActionLinkButtons offer={offer} />
             {canUseAssistant(offer) && (
               <SmallButton onClick={() => onAnalyze(offer)} disabled={busyId === offer.id}>
@@ -368,7 +435,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-function SearchSummary({ summary }) {
+function SearchSummary({ summary, saved = false }) {
   const internet = summary.internet;
   const gmail = summary.gmail && !summary.gmail.skipped ? summary.gmail : null;
   const totalNew = (internet?.new || 0) + (gmail?.new || 0);
@@ -404,7 +471,10 @@ function SearchSummary({ summary }) {
           border: '1px solid var(--border-faint)', display: 'grid', gap: 4,
         }}
       >
-        <strong>{totalNew > 0 ? plural(totalNew, 'oferta nueva', 'ofertas nuevas') : 'No aparecieron ofertas nuevas'}</strong>
+        <strong>
+          {saved && summary.run_at ? `Última búsqueda (${fmtDateTime(summary.run_at)}): ` : ''}
+          {totalNew > 0 ? plural(totalNew, 'oferta nueva', 'ofertas nuevas') : 'No aparecieron ofertas nuevas'}
+        </strong>
         {internet && (
           <span>
             🌐 Internet: {plural(internet.new, 'nueva', 'nuevas')} — se revisaron {internet.found}.
@@ -536,7 +606,7 @@ function GmailLabelsPanel({ onClose }) {
 
 // ── Mis postulaciones ─────────────────────────────────────────────────────────
 
-function SavedTab({ offers, busyId, onPatch, onAnalyze }) {
+function SavedTab({ offers, busyId, onPatch, onRemove, onAnalyze }) {
   const [filter, setFilter] = useState('todas');
   const active = SAVED_FILTERS.find((f) => f.id === filter) || SAVED_FILTERS[0];
   const visible = offers.filter(active.match);
@@ -571,6 +641,7 @@ function SavedTab({ offers, busyId, onPatch, onAnalyze }) {
             offer={offer}
             busy={busyId === offer.id}
             onPatch={(patch) => onPatch(offer, patch)}
+            onRemove={() => onRemove(offer)}
             onAnalyze={() => onAnalyze(offer)}
           />
         ))}
@@ -579,7 +650,31 @@ function SavedTab({ offers, busyId, onPatch, onAnalyze }) {
   );
 }
 
-function SavedOfferCard({ offer, busy, onPatch, onAnalyze }) {
+// ── Descartadas ───────────────────────────────────────────────────────────────
+
+function DismissedTab({ offers, busyId, onRestore }) {
+  return (
+    <div className="flex flex-col gap-4">
+      <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+        Las que descartaste o quitaste vos. No vuelven a aparecer en las búsquedas; con «Restaurar»
+        vuelven a Resultados (o a Mis postulaciones si ya tenían un estado de postulación).
+      </span>
+      {offers.length === 0 && <EmptyState text="No descartaste ninguna oferta." />}
+      <div style={{ display: 'grid', gap: 10 }}>
+        {offers.map((offer) => (
+          <OfferCard key={offer.id} offer={offer} compact>
+            <ActionLinkButtons offer={offer} />
+            <SmallButton variant="primary" onClick={() => onRestore(offer)} disabled={busyId === offer.id}>
+              Restaurar {restoreTarget(offer) === 'saved' ? 'a Mis postulaciones' : 'a Resultados'}
+            </SmallButton>
+          </OfferCard>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SavedOfferCard({ offer, busy, onPatch, onRemove, onAnalyze }) {
   const [notes, setNotes] = useState(offer.notes || '');
   useEffect(() => { setNotes(offer.notes || ''); }, [offer.notes]);
   const days = daysSinceContact(offer);
@@ -654,7 +749,7 @@ function SavedOfferCard({ offer, busy, onPatch, onAnalyze }) {
               {offer.career_session_id ? 'Abrir en Asistente' : 'Analizar en Asistente'}
             </SmallButton>
           )}
-          <SmallButton variant="danger" onClick={() => onPatch({ status: 'dismissed' })} disabled={busy}>
+          <SmallButton variant="danger" onClick={onRemove} disabled={busy}>
             Quitar
           </SmallButton>
         </div>
@@ -792,21 +887,22 @@ function ActionLinkButtons({ offer }) {
       </>
     );
   }
-  // Sin link confirmado: primero Google; el link dudoso (o el del mail) queda como opción secundaria.
+  // Sin link confirmado: primero el link que vino en el mail (lo mandó el propio
+  // portal), si hay; después Google; el link dudoso de internet queda como opción secundaria.
   const expired = offer.link_status === 'vencido';
   const warning = expired ? '⚠ aviso vencido' : '⚠ link sin confirmar';
   const why = offer.link_note
     || 'No se pudo confirmar que el link lleve al aviso: puede estar vencido o mal copiado.';
   return (
     <>
-      <LinkButton href={googleSearchUrl(offer)} title="Busca el aviso en Google con el puesto, la empresa y el lugar">
-        Buscar en Google
-      </LinkButton>
       {offer.mail_link && (
-        <LinkButton href={offer.mail_link} secondary title="Link del aviso tal como vino en el mail">
+        <LinkButton href={offer.mail_link} title="Link del aviso tal como vino en el mail del portal">
           Ver aviso (del mail)
         </LinkButton>
       )}
+      <LinkButton href={googleSearchUrl(offer)} title="Busca el aviso en Google con el puesto, la empresa y el lugar">
+        Buscar en Google
+      </LinkButton>
       {offer.url && (
         <LinkButton href={offer.url} secondary title={why}>Ver aviso</LinkButton>
       )}

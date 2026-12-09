@@ -450,7 +450,7 @@ async def run_search() -> dict:
         gmail_ran = gmail is not None and not gmail.get("skipped")
         if internet is None and not gmail_ran:
             raise RuntimeError(internet_error or "No se pudo completar la búsqueda.")
-        return {
+        summary = {
             **(internet or {}),
             "run_at": run_at.isoformat(),
             "internet": internet,
@@ -458,6 +458,11 @@ async def run_search() -> dict:
             "gmail": gmail,
             "gmail_error": gmail_error,
         }
+        try:
+            _save_last_summary(summary)
+        except Exception as exc:  # el resumen guardado es un extra: no corta la búsqueda
+            print(f"[job_search] No se pudo guardar el resumen: {exc!r}")
+        return summary
     finally:
         _search_lock.release()
 
@@ -611,6 +616,44 @@ def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at) 
 
 FOLLOW_UP_DAYS = 7
 _FOLLOW_UP_STATES = ("postulado", "en_proceso")
+STALE_RESULT_DAYS = 30
+_SETTING_LAST_SEARCH = "job_search_last_summary"
+
+
+def archive_stale_results(days: int = STALE_RESULT_DAYS) -> int:
+    """Resultados que nadie tocó en 30 días (ni guardados ni descartados) pasan a
+    'archived' (la sacó el sistema, no el usuario). Siguen contando para no
+    repetirse en búsquedas futuras."""
+    with Session(engine) as db:
+        res = db.execute(text("""
+            UPDATE job_offers SET status = 'archived', updated_at = now()
+            WHERE status = 'result' AND application_status IS NULL
+              AND COALESCE(updated_at, created_at) < now() - make_interval(days => :days)
+        """), {"days": days})
+        db.commit()
+    if res.rowcount:
+        print(f"[job_search] {res.rowcount} resultados con más de {days} días pasaron a archivados")
+    return res.rowcount
+
+
+def _save_last_summary(summary: dict) -> None:
+    with Session(engine) as db:
+        db.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES (:k, :v)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"k": _SETTING_LAST_SEARCH, "v": json.dumps(summary, ensure_ascii=False, default=str)})
+        db.commit()
+
+
+def get_last_summary() -> dict | None:
+    """El resumen de la última búsqueda (para que no se pierda al recargar)."""
+    with Session(engine) as db:
+        row = db.execute(text("SELECT value FROM system_settings WHERE key = :k"),
+                         {"k": _SETTING_LAST_SEARCH}).fetchone()
+    try:
+        return json.loads(row[0]) if row and row[0] else None
+    except json.JSONDecodeError:
+        return None
 
 
 def list_offers(status: str) -> list[dict]:
@@ -671,6 +714,9 @@ def update_offer(offer_id: int, payload) -> dict | None:
         fields["application_status"] = payload.application_status
         if payload.application_status == "postulado" and not current.get("applied_at"):
             fields["applied_at"] = now
+        if payload.application_status == "pendiente":
+            # Volver a "Pendiente" = todavía no te postulaste: la fecha no tiene sentido.
+            fields["applied_at"] = None
         if payload.application_status in ("en_proceso", "entrevista"):
             fields["last_contact_at"] = now
 

@@ -180,6 +180,14 @@ export function useGmailAlerts(enabled) {
 }
 
 // Búsquedas: status 'result' (resultados) o 'saved' (mis postulaciones)
+export function useLastJobSearch() {
+  return useQuery({
+    queryKey: ['jobOffers', 'lastSearch'],
+    queryFn: () => import('./api').then(m => m.fetchLastJobSearch()),
+    staleTime: 60_000,
+  });
+}
+
 export function useJobOffers(status) {
   return useQuery({
     queryKey: ['jobOffers', status],

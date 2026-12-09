@@ -121,6 +121,16 @@ async def lifespan(app: FastAPI):
         id="career_resends",
         replace_existing=True,
     )
+    # Búsquedas: resultados sin tocar en 30 días → archivados (una vez por día, 06:00 ART).
+    from modules import job_search
+    _scheduler.add_job(
+        job_search.archive_stale_results,
+        trigger="cron",
+        hour=9,
+        minute=0,
+        id="archive_stale_job_offers",
+        replace_existing=True,
+    )
     # DISABLE_SCHEDULER=1 (solo para pruebas en la compu, nunca en Render): no
     # arranca ninguna tarea automática, así un backend local no manda mails
     # reales ni reprograma la cola en paralelo con producción.
@@ -1406,6 +1416,13 @@ def list_job_offers(status: str = Query("result")):
     if status not in schemas.JOB_OFFER_STATUSES:
         raise HTTPException(status_code=400, detail="Estado inválido.")
     return job_search.list_offers(status)
+
+
+@app.get("/job-offers/last-search")
+def last_job_search():
+    """Resumen de la última búsqueda (para mostrarlo aunque se recargue la página)."""
+    from modules import job_search
+    return {"summary": job_search.get_last_summary()}
 
 
 @app.post("/job-offers/search")

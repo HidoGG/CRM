@@ -202,6 +202,11 @@ export async function fetchJobOffers(status = 'result') {
   return getJson(`/job-offers?status=${encodeURIComponent(status)}`);
 }
 
+/** Resumen guardado de la última búsqueda ({ summary } o { summary: null }). */
+export async function fetchLastJobSearch() {
+  return getJson('/job-offers/last-search');
+}
+
 /** Busca ofertas nuevas en Google (tarda 1–2 minutos). */
 export async function searchJobOffers() {
   const res = await apiFetch(`${API_BASE}/job-offers/search`, { method: 'POST' });
