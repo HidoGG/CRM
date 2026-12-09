@@ -10,7 +10,7 @@ Qué revisa (sin IA, modules/profile_claims):
     certificación que no está en el perfil (ej. "permisos ATS") pasa a
     "A confirmar". (Las viejas no traen cita del perfil: eso no se puede revisar.)
   - motivo (📌): saca "vigente"… y avisa si nombra algo fuera del perfil.
-  - link de Bumeran / ZonaJobs sin confirmar: se saca (queda en url_previous).
+  - link de Bumeran / ZonaJobs / Jooble sin confirmar: se saca (queda en url_previous).
 Solo ofertas con datos de internet ('internet' / 'both') que no estén descartadas.
 """
 import json
@@ -37,8 +37,6 @@ SQL = """
     ORDER BY id
 """
 
-_BUMERAN_NOTE = ("Bumeran/ZonaJobs no dejan verificar el link y Google no usó esa página: "
-                 "puede no existir. Buscalo en Google.")
 
 
 def _connect():
@@ -68,7 +66,7 @@ def _recheck(o: dict) -> dict:
     if (o["url"] and o["link_status"] != offer_links.CONFIRMADO
             and offer_links.is_unverifiable_portal(o["url"])):
         changes.update({"url": None, "url_key": None, "url_previous": o["url"],
-                        "link_status": offer_links.SIN_CONFIRMAR, "link_note": _BUMERAN_NOTE,
+                        "link_status": offer_links.SIN_CONFIRMAR, "link_note": offer_links.unverifiable_note(o["url"]),
                         "url_verified": False})
     return changes
 

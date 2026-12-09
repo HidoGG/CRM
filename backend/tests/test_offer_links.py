@@ -131,3 +131,12 @@ def test_otro_portal_sin_verificar_conserva_el_link(monkeypatch):
     monkeypatch.setattr(ol, "check_live", lambda url, title: (SIN_CONFIRMAR, "responde 403"))
     r = ol.assess(CT_CHOKE, "Operador de Choke MPD")
     assert (r["url"], r["link_status"]) == (CT_CHOKE, SIN_CONFIRMAR)
+
+
+def test_jooble_con_cloudflare_no_guarda_el_link(monkeypatch):
+    # Caso real dic. 2026: "Técnico Oficial 1", ar.jooble.org/desc/… → 403 (Cloudflare)
+    url = "https://ar.jooble.org/desc/-1234567890123456789"
+    monkeypatch.setattr(ol, "check_live", lambda u, t: (SIN_CONFIRMAR, "responde 403"))
+    r = ol.assess(url, "Técnico Oficial 1")
+    assert (r["url"], r["url_previous"]) == (None, url)
+    assert r["link_note"].startswith("Jooble no deja verificar")
