@@ -536,7 +536,12 @@ function GmailSendButton({ sessionId, messageContent, hasCv, emailSubject, email
                 onChange={e => setResendDays(Math.min(RESEND_MAX_DAYS, Math.max(1, Number(e.target.value) || 1)))}
                 disabled={resendSaving}
               />
-              <span className="career-resend-days-suffix">día{resendDays === 1 ? '' : 's'}</span>
+              <span
+                className="career-resend-days-suffix"
+                title="Sin sábados, domingos ni feriados: si un día no es hábil, el envío pasa al siguiente día hábil"
+              >
+                día{resendDays === 1 ? '' : 's'} hábil{resendDays === 1 ? '' : 'es'}
+              </span>
             </div>
 
             <label className="career-draft-edit-field-label">Horarios (hora ART)</label>

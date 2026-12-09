@@ -17,17 +17,30 @@ from modules.crm_service import ART_TZ
 from modules.database import get_session, row_to_dict
 
 
+def _is_business_day(day) -> bool:
+    """Mismo criterio que la cola de Contactos: días del cronograma por defecto
+    (lunes a viernes) y sin feriados argentinos."""
+    from modules.crm_service import _is_sending_day
+    return _is_sending_day(datetime(day.year, day.month, day.day, 12, tzinfo=ART_TZ))
+
+
 def build_schedule_slots(days: int, hours: list[str], now_art: datetime | None = None) -> list[datetime]:
-    """Arma la lista de horarios (en UTC) para los próximos `days` días, en cada
-    uno de los `hours` (formato "HH:MM", hora ART). Descarta los horarios de
-    hoy que ya pasaron — no se corren para el día siguiente, simplemente no
-    se programan. Devuelve la lista ordenada.
+    """Arma la lista de horarios (en UTC) para los próximos `days` días HÁBILES,
+    en cada uno de los `hours` (formato "HH:MM", hora ART). Sábados, domingos y
+    feriados se saltean (el envío pasa al siguiente día hábil). Descarta los
+    horarios de hoy que ya pasaron. Devuelve la lista ordenada.
     """
     now_art = now_art or datetime.now(ART_TZ)
-    today = now_art.date()
+    day = now_art.date()
+    business_days = []
+    for _ in range(days * 3 + 14):  # tope de seguridad: nunca un bucle infinito
+        if len(business_days) >= days:
+            break
+        if _is_business_day(day):
+            business_days.append(day)
+        day += timedelta(days=1)
     slots: list[datetime] = []
-    for day_offset in range(days):
-        day = today + timedelta(days=day_offset)
+    for day in business_days:
         for h in hours:
             hh, mm = h.split(":")
             slot_art = datetime(day.year, day.month, day.day, int(hh), int(mm), tzinfo=ART_TZ)
@@ -90,7 +103,7 @@ def get_schedule_status(session_id: int) -> dict:
         rows = db.execute(
             text("""
                 SELECT status, scheduled_at, sent_at FROM career_resend_jobs
-                WHERE session_id = :id ORDER BY scheduled_at ASC
+                WHERE session_id = :id AND status <> 'cancelled' ORDER BY scheduled_at ASC
             """),
             {"id": session_id},
         ).fetchall()
@@ -116,6 +129,9 @@ def send_due_resends() -> dict:
 
     if get_sending_pause()["paused"]:
         return {"sent": 0, "failed": 0, "paused": True}
+
+    if not _is_business_day(datetime.now(ART_TZ).date()):
+        return {"sent": 0, "failed": 0, "postponed": postpone_due_to_business_day()}
 
     now = datetime.now(timezone.utc)
     sent_count = 0
@@ -182,6 +198,61 @@ def send_due_resends() -> dict:
     if sent_count or failed_count:
         print(f"[career_resend] Ciclo terminado: {sent_count} enviados, {failed_count} fallidos")
     return {"sent": sent_count, "failed": failed_count}
+
+
+def next_business_slot(slot_utc: datetime) -> datetime:
+    """Mismo horario (hora ART) en el siguiente día hábil."""
+    slot_art = slot_utc.astimezone(ART_TZ)
+    day = slot_art.date() + timedelta(days=1)
+    while not _is_business_day(day):
+        day += timedelta(days=1)
+    moved = datetime(day.year, day.month, day.day, slot_art.hour, slot_art.minute, tzinfo=ART_TZ)
+    return moved.astimezone(timezone.utc)
+
+
+def postpone_due_to_business_day() -> int:
+    """Día no hábil (sábado, domingo o feriado): los reenvíos que vencen hoy
+    pasan al siguiente día hábil a la misma hora. Si esa sesión ya tiene uno a
+    esa hora, este se cancela (así el lunes no le llegan dos mails iguales)."""
+    today_end_art = datetime.now(ART_TZ).replace(hour=23, minute=59, second=59)
+    moved = 0
+    with get_session() as db:
+        rows = db.execute(
+            text("""
+                SELECT id, session_id, scheduled_at FROM career_resend_jobs
+                WHERE status = 'pending' AND scheduled_at <= :limit
+                ORDER BY scheduled_at
+                FOR UPDATE SKIP LOCKED
+            """),
+            {"limit": today_end_art.astimezone(timezone.utc)},
+        ).fetchall()
+        for job_id, session_id, scheduled_at in rows:
+            new_at = next_business_slot(scheduled_at)
+            taken = db.execute(
+                text("""
+                    SELECT 1 FROM career_resend_jobs
+                    WHERE session_id = :sid AND status = 'pending' AND scheduled_at = :at AND id <> :id
+                """),
+                {"sid": session_id, "at": new_at, "id": job_id},
+            ).fetchone()
+            if taken:
+                db.execute(
+                    text("""
+                        UPDATE career_resend_jobs SET status = 'cancelled',
+                               error_message = 'Caía en día no hábil y ya había uno a esa hora del siguiente día hábil.'
+                        WHERE id = :id
+                    """),
+                    {"id": job_id},
+                )
+            else:
+                db.execute(
+                    text("UPDATE career_resend_jobs SET scheduled_at = :at WHERE id = :id"),
+                    {"at": new_at, "id": job_id},
+                )
+                moved += 1
+    if rows:
+        print(f"[career_resend] Día no hábil: {moved} reenvíos pasados al siguiente día hábil")
+    return moved
 
 
 def _mark_job(job_id: int, status: str, error_message: str | None = None) -> None:

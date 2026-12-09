@@ -106,7 +106,16 @@ D = gaps importantes
 F = no aplica
 
 Sé honesto: no infles la nota. Experiencia real de Gabriel en pozo: ~1 año y 3 meses (DLS).
-No digas que cumple algo que no está en su perfil. Nunca digas que su categoría o puesto fue
+No digas que cumple algo que no está en su perfil.
+
+━━━ "CUMPLE" SOLO CON DATOS DEL PERFIL ━━━
+Cada punto de "cumple" es un requisito DEL AVISO que el PERFIL de arriba respalda. En
+"dato_del_perfil" copiá TEXTUALMENTE (letra por letra, de 2 a 12 palabras seguidas) la parte
+del perfil que lo respalda. Un sistema automático verifica esa copia: si no está en el perfil,
+el punto se descarta. Nunca uses como respaldo el texto del aviso ni lo que "suele" tener un
+técnico. Si el aviso pide algo que el perfil NO menciona (ni a favor ni en contra), va en
+"a_confirmar", no en "cumple" ni en "no_cumple". "no_cumple" es para lo que el perfil
+claramente no tiene (ej. años de experiencia que no alcanza, título de ingeniero). Nunca digas que su categoría o puesto fue
 "Enganchador" (era Peón Práctico Cat. IV habilitado, cubriendo el puesto) ni que fue técnico
 hidráulico o de mantenimiento en Fluodinámica (fue Vendedor Técnico).
 
@@ -122,8 +131,9 @@ Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofert
     "url": "el link de la oferta copiado TAL CUAL de los resultados (no lo armes ni lo modifiques; '' si no hay)",
     "publicado": "fecha o antigüedad si aparece, si no ''",
     "score": "A" | "B" | "C" | "D" | "F",
-    "cumple": ["requisito clave que cumple", "..."],
+    "cumple": [{"requisito": "requisito del aviso", "dato_del_perfil": "copia textual del perfil"}],
     "no_cumple": ["requisito clave que NO cumple", "..."],
+    "a_confirmar": ["requisito del aviso que el perfil no menciona", "..."],
     "razon": "1 línea",
     "cv_id": el número de id de uno de los CVS DISPONIBLES (los recibís al final del mensaje), o null,
     "resumen_aviso": "2-5 líneas con lo que pide el aviso (tareas, requisitos, régimen)"
@@ -271,6 +281,31 @@ def _as_lines(value) -> str:
     return str(value or "").strip()
 
 
+CONFIRM_PREFIX = "A confirmar: "
+_PROFILE_PLAIN = f" {offer_text.plain(GABRIEL_PROFILE)} "
+
+
+def verify_meets(raw) -> tuple[list[str], list[str]]:
+    """Control SIN IA de los "cumple": cada punto tiene que traer una copia textual
+    del perfil (dato_del_perfil) que exista de verdad en GABRIEL_PROFILE.
+
+    Devuelve (cumple verificados, a confirmar). Lo que no trae respaldo, o trae
+    uno que no está en el perfil, pasa a "a confirmar": nunca se muestra como ✅.
+    """
+    meets, to_confirm = [], []
+    for entry in raw if isinstance(raw, list) else ([raw] if raw else []):
+        if isinstance(entry, dict):
+            req = str(entry.get("requisito") or "").strip()
+            quote = offer_text.plain(str(entry.get("dato_del_perfil") or ""))
+        else:  # formato viejo (texto suelto): no trae respaldo
+            req, quote = str(entry or "").strip(), ""
+        if not req:
+            continue
+        backed = len(quote.split()) >= 2 and f" {quote} " in _PROFILE_PLAIN
+        (meets if backed else to_confirm).append(req)
+    return meets, to_confirm
+
+
 def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] | None = None,
                  cvs: list[dict] | None = None) -> dict | None:
     title = str(item.get("puesto") or "").strip()
@@ -290,6 +325,10 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
     if url and not key:
         url = None
     cv_id, cv_name = _pick_cv(item, cvs or [])
+    meets, to_confirm = verify_meets(item.get("cumple"))
+    to_confirm += [str(x).strip() for x in (item.get("a_confirmar") or []) if str(x).strip()]
+    gaps = [str(x).strip() for x in (item.get("no_cumple") or []) if str(x).strip()]
+    gaps += [f"{CONFIRM_PREFIX}{x}" for x in dict.fromkeys(to_confirm)]
     return {
         "title": title[:300],
         "company": (str(item.get("empresa") or "").strip() or "Confidencial")[:200],
@@ -300,8 +339,8 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
         "url_key": key,
         "posted_text": str(item.get("publicado") or "").strip()[:100],
         "score": score,
-        "meets": _as_lines(item.get("cumple"))[:2000],
-        "gaps": _as_lines(item.get("no_cumple"))[:2000],
+        "meets": _as_lines(meets)[:2000],
+        "gaps": _as_lines(gaps)[:2000],
         "reason": str(item.get("razon") or "").strip()[:500],
         "cv_recommended": cv_name,
         "cv_file_id": cv_id,

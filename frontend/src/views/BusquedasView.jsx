@@ -34,6 +34,8 @@ const TABS = [
 ];
 
 const UNDO_SECONDS = 10;
+// Igual que job_search.CONFIRM_PREFIX: requisito del aviso que el perfil no menciona.
+const CONFIRM_PREFIX = 'A confirmar: ';
 
 /** A dónde vuelve una descartada al restaurarla: si tenía postulación (o nota D/F,
  *  que Resultados no muestra) va a "Mis postulaciones"; si no, a "Resultados". */
@@ -819,7 +821,17 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
               <span key={`m${i}`} style={{ color: 'var(--text-primary)' }}>✅ {m}</span>
             ))}
             {gaps.map((g, i) => (
-              <span key={`g${i}`} style={{ color: 'var(--text-secondary)' }}>❌ {g}</span>
+              g.startsWith(CONFIRM_PREFIX) ? (
+                <span
+                  key={`g${i}`}
+                  title="El aviso lo pide y tu perfil no lo menciona: fijate si lo tenés"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  ❓ {g.slice(CONFIRM_PREFIX.length)} <em style={{ fontSize: '0.78rem' }}>(a confirmar)</em>
+                </span>
+              ) : (
+                <span key={`g${i}`} style={{ color: 'var(--text-secondary)' }}>❌ {g}</span>
+              )
             ))}
           </div>
         )}
