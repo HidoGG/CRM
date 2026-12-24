@@ -447,13 +447,24 @@ function SearchSummary({ summary, saved = false }) {
   if (internet?.merged) internetParts.push(`${internet.merged} ya estaban por Gmail`);
   if (internet?.low_score) internetParts.push(`${internet.low_score} descartadas por nota baja (D/F)`);
   if (internet?.other_zone) internetParts.push(`${internet.other_zone} de otra zona`);
+  if (internet?.excluded) internetParts.push(`${internet.excluded} de empresas excluidas`);
+  if (internet?.expired) internetParts.push(`${plural(internet.expired, 'vencida', 'vencidas')} (fueron directo a Descartadas)`);
 
   const gmailParts = [];
   if (gmail?.already_known) gmailParts.push(`${plural(gmail.already_known, 'repetida', 'repetidas')} (ya estaban en tu lista, guardadas o descartadas)`);
   if (gmail?.merged) gmailParts.push(`${gmail.merged} ya estaban por internet (quedó una sola tarjeta)`);
   if (gmail?.other_zone) gmailParts.push(`${gmail.other_zone} de otra zona`);
+  if (gmail?.excluded) gmailParts.push(`${gmail.excluded} de empresas excluidas`);
   if (gmail?.unreadable) gmailParts.push(`${plural(gmail.unreadable, 'mail no se pudo leer', 'mails no se pudieron leer')} (quedan con «Ver mail»)`);
 
+  const apps = summary.applications;
+  const appParts = [];
+  if (apps?.confirmed) appParts.push(`${plural(apps.confirmed, 'oferta marcada', 'ofertas marcadas')} como Postulado`);
+  if (apps?.rejected) appParts.push(`${plural(apps.rejected, 'oferta marcada', 'ofertas marcadas')} como Rechazado`);
+  const clean = summary.auto_clean;
+  const cleanParts = [];
+  if (clean?.expired) cleanParts.push(`${plural(clean.expired, 'oferta vencida', 'ofertas vencidas')}`);
+  if (clean?.excluded) cleanParts.push(`${clean.excluded} de empresas excluidas`);
   const warnings = [summary.internet_error, summary.gmail_error].filter(Boolean);
   if (summary.gmail?.skipped === 'no_labels') {
     warnings.push('Gmail: todavía no elegiste etiquetas. Tocá «✉️ Etiquetas de Gmail».');
@@ -499,6 +510,12 @@ function SearchSummary({ summary, saved = false }) {
             ✉️ Gmail: {plural(gmail.new, 'nueva', 'nuevas')} — {plural(gmail.mails_read, 'mail leído', 'mails leídos')}.
             {gmailParts.length > 0 && ` (${gmailParts.join(' · ')})`}
           </span>
+        )}
+        {appParts.length > 0 && (
+          <span>📬 Avisos de postulación: {appParts.join(' · ')}.</span>
+        )}
+        {cleanParts.length > 0 && (
+          <span>🤖 Se pasaron a Descartadas: {cleanParts.join(' · ')}.</span>
         )}
       </div>
       {warnings.map((w) => (
@@ -665,17 +682,31 @@ function SavedTab({ offers, busyId, onPatch, onRemove, onAnalyze }) {
 
 // ── Descartadas ───────────────────────────────────────────────────────────────
 
+// Por qué la sacó / movió el sistema (job_offers.auto_reason)
+const AUTO_REASON_TEXT = {
+  vencida: 'La sacó el sistema: el aviso venció o el link ya no existe.',
+  empresa_excluida: 'La sacó el sistema: la empresa está en «Empresas excluidas».',
+  ya_postulado: 'Movida por el sistema: llegó un mail que confirma esta postulación.',
+  rechazado: 'Movida por el sistema: llegó un mail de rechazo de esta postulación.',
+};
+
 function DismissedTab({ offers, busyId, onRestore }) {
   return (
     <div className="flex flex-col gap-4">
       <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-        Las que descartaste o quitaste vos. No vuelven a aparecer en las búsquedas; con «Restaurar»
-        vuelven a Resultados (o a Mis postulaciones si ya tenían un estado de postulación).
+        Las que descartaste o quitaste vos, y las que el sistema sacó solo (por ejemplo, aviso vencido).
+        No vuelven a aparecer en las búsquedas; con «Restaurar» vuelven a Resultados (o a Mis
+        postulaciones si ya tenían un estado de postulación).
       </span>
       {offers.length === 0 && <EmptyState text="No descartaste ninguna oferta." />}
       <div style={{ display: 'grid', gap: 10 }}>
         {offers.map((offer) => (
           <OfferCard key={offer.id} offer={offer} compact>
+            {AUTO_REASON_TEXT[offer.auto_reason] && (
+              <span style={{ width: '100%', fontSize: '0.8rem', color: 'var(--amber-text)' }}>
+                🤖 {AUTO_REASON_TEXT[offer.auto_reason]}
+              </span>
+            )}
             <ActionLinkButtons offer={offer} />
             <SmallButton variant="primary" onClick={() => onRestore(offer)} disabled={busyId === offer.id}>
               Restaurar {restoreTarget(offer) === 'saved' ? 'a Mis postulaciones' : 'a Resultados'}

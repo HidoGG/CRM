@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 
 from modules.database import get_session, insert_history, now_utc, row_to_dict
-from modules import industry_service
+from modules import exclusions, industry_service
 
 
 # ---------------------------------------------------------------------------
@@ -2836,7 +2836,92 @@ def review_contacts_of_blocked_companies() -> int:
     if bounced or replied:
         print(f"[email_jobs] A Revisar: {len(bounced)} por empresa que rebotó, "
               f"{len(replied)} por empresa que ya respondió")
-    return len(bounced) + len(replied)
+    try:
+        extra = review_excluded_and_dead_domains()
+    except Exception as exc:  # no frena la revisión principal
+        print(f"[email_jobs] No se pudo revisar exclusiones / dominios: {exc!r}")
+        extra = 0
+    return len(bounced) + len(replied) + extra
+
+
+def review_excluded_and_dead_domains() -> int:
+    """Contactos en cola de una empresa excluida → Sacar; de un dominio que no
+    recibe correo (DNS) → Revisar. Mismas reglas que evaluate_send
+    ('empresa_excluida' / 'dominio_sin_correo'), pero antes de llegar a la
+    hora del envío: así no figuran como "próximos envíos"."""
+    from modules import send_rules
+    from modules.email_validation import check_domains
+
+    with get_session() as s:
+        rows = s.execute(text("""
+            SELECT id, email, company FROM contacts
+            WHERE next_action IN ('enviar', 'seguir')
+              AND bounced_at IS NULL
+              AND COALESCE(lower(status), '') NOT IN ('sacar', 'portal')
+              AND email LIKE '%@%'
+        """)).fetchall()
+        entries = exclusions.load(s, use_cache=False)
+        excluded = [(cid, e) for cid, email, company in rows
+                    if (e := exclusions.match_company(entries, company, email))]
+        for cid, entry in excluded:
+            _mark_excluded(s, cid, entry.label)
+        skip = {cid for cid, _ in excluded}
+        rest = [(cid, send_rules.email_domain(email)) for cid, email, _ in rows if cid not in skip]
+        domains = {d for _, d in rest if d and d not in send_rules.PUBLIC_DOMAINS}
+        # Consulta en paralelo y llena el mismo recuerdo de 6 h que usa el envío
+        pending = {d for d in domains if d not in _DOMAIN_MAIL_CACHE}
+        for d, ok in check_domains(pending).items():
+            if ok is not None:
+                _DOMAIN_MAIL_CACHE[d] = (_time.monotonic(), ok)
+        dead = [(cid, d) for cid, d in rest if _DOMAIN_MAIL_CACHE.get(d, (0, None))[1] is False]
+        for cid, d in dead:
+            _mark_needs_review(s, cid, _domain_dead_why(f"x@{d}"))
+    if excluded or dead:
+        print(f"[email_jobs] {len(excluded)} contactos de empresas excluidas → Sacar; "
+              f"{len(dead)} con dominio sin correo → Revisar")
+    return len(excluded) + len(dead)
+
+
+_DOMAIN_MAIL_CACHE: dict[str, tuple[float, bool | None]] = {}
+_DOMAIN_MAIL_TTL = 6 * 3600
+
+
+def _domain_accepts_mail_cached(domain: str) -> bool | None:
+    """¿El dominio recibe correo? (DNS: MX o A). None = público, vacío o no se
+    pudo verificar. Se recuerda 6 h para no consultar el DNS en cada envío."""
+    from modules import send_rules
+    from modules.email_validation import domain_accepts_mail
+
+    if not domain or domain in send_rules.PUBLIC_DOMAINS:
+        return None
+    cached = _DOMAIN_MAIL_CACHE.get(domain)
+    if cached and _time.monotonic() - cached[0] < _DOMAIN_MAIL_TTL:
+        return cached[1]
+    result = domain_accepts_mail(domain)
+    if result is not None:  # un error de red no se recuerda
+        _DOMAIN_MAIL_CACHE[domain] = (_time.monotonic(), result)
+    return result
+
+
+def _domain_dead_why(email: str | None) -> str:
+    domain = (email or "").rsplit("@", 1)[-1]
+    return (f"El dominio {domain} no existe o no recibe correo (revisión DNS antes de enviar): "
+            "no se envió. Revisá si la empresa cambió de dominio.")
+
+
+def _mark_excluded(s, contact_id: int, label: str) -> None:
+    """Empresa excluida: sale de la cola (Sacar) y se cancelan sus envíos."""
+    why = f"Empresa excluida ({label}): no se le manda nada." if label else "Empresa excluida: no se le manda nada."
+    s.execute(text("""
+        UPDATE contacts SET status = 'sacar', next_action = 'revisar_manual', updated_at = :now
+        WHERE id = :id
+    """), {"now": now_utc(), "id": contact_id})
+    s.execute(text("""
+        UPDATE email_jobs SET status = 'cancelled', error_message = :e
+        WHERE contact_id = :id AND status = 'pending'
+    """), {"e": why[:500], "id": contact_id})
+    insert_history(s, event_type="contact.excluded", entity_type="contact",
+                   entity_id=str(contact_id), message=why)
 
 
 def _mark_needs_review(s, contact_id: int, why: str) -> None:
@@ -2892,6 +2977,9 @@ def _process_one_job(j: dict, rules) -> str:
     now = now_utc()
     with get_session() as s:
         stats = send_rules.contact_stats(s, j["contact_id"], j.get("email"), _today_start_utc())
+        excluded = exclusions.match_company(exclusions.load(s), j.get("company"), j.get("email"))
+    stats["company_excluded"] = bool(excluded)
+    stats["domain_accepts_mail"] = _domain_accepts_mail_cached(send_rules.email_domain(j.get("email")))
     contact = {
         "next_action": normalize_next_action(j.get("contact_next_action")),
         "status": normalize_status(j.get("contact_status")),
@@ -2923,6 +3011,10 @@ def _process_one_job(j: dict, rules) -> str:
                     _mark_needs_review(s, j["contact_id"], _company_bounced_why(stats))
                 elif verdict.reason == "empresa_respondio":
                     _mark_needs_review(s, j["contact_id"], _company_replied_why(stats))
+                elif verdict.reason == "empresa_excluida":
+                    _mark_excluded(s, j["contact_id"], excluded.label if excluded else "")
+                elif verdict.reason == "dominio_sin_correo":
+                    _mark_needs_review(s, j["contact_id"], _domain_dead_why(j.get("email")))
         print(f"[email_jobs] Job {j['id']} no sale ({verdict.reason}) — {j.get('email')}")
         return "skipped"
 

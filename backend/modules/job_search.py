@@ -29,7 +29,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from modules.database import engine, now_utc, row_to_dict
-from modules import offer_links, offer_text, profile_claims
+from modules import exclusions, offer_links, offer_text, profile_claims
 from modules.gabriel_profile import GABRIEL_PROFILE
 
 _MODEL_NAME = os.getenv("JOB_SEARCH_GEMINI_MODEL") or os.getenv("CAREER_GEMINI_MODEL", "gemini-3.5-flash")
@@ -514,6 +514,17 @@ async def run_search() -> dict:
             "gmail": gmail,
             "gmail_error": gmail_error,
         }
+        # Mails de confirmación / rechazo de postulaciones (reglas fijas, sin IA):
+        # después de guardar las ofertas nuevas, así también se marcan esas.
+        try:
+            from modules import application_mails
+            summary["applications"] = await asyncio.to_thread(application_mails.read_application_mails, run_at)
+        except Exception as exc:
+            print(f"[application_mails] No se pudieron leer las postulaciones: {exc!r}")
+        try:
+            summary["auto_clean"] = await asyncio.to_thread(auto_clean_results)
+        except Exception as exc:
+            print(f"[job_search] No se pudo limpiar resultados: {exc!r}")
         try:
             _save_last_summary(summary)
         except Exception as exc:  # el resumen guardado es un extra: no corta la búsqueda
@@ -528,6 +539,7 @@ async def _run_internet(run_at) -> dict:
     with Session(engine) as db:
         hint = _known_offers_hint(db)
         cvs = _cv_catalog(db)
+        excluded_entries = exclusions.load(db, use_cache=False)
 
     # Paso 1: búsquedas en paralelo (cada una con su reintento)
     results = await asyncio.gather(*(_search_topic(t, hint) for t in _SEARCH_TOPICS))
@@ -552,7 +564,7 @@ async def _run_internet(run_at) -> dict:
     items = await _evaluate(results_text, cvs)
 
     found = len(items)
-    low_score = other_zone = known = broken_links = merged = 0
+    low_score = other_zone = known = broken_links = merged = excluded = expired = 0
     inserted_ids: list[int] = []
 
     candidates: list[dict] = []
@@ -565,6 +577,9 @@ async def _run_internet(run_at) -> dict:
             continue
         if offer["provincia"] and offer["provincia"] not in _ALLOWED_PROVINCES:
             other_zone += 1
+            continue
+        if exclusions.match_company(excluded_entries, offer["company"], url=offer["url"]):
+            excluded += 1  # empresa excluida (Configuración): ni se guarda
             continue
         candidates.append(offer)
 
@@ -604,6 +619,11 @@ async def _run_internet(run_at) -> dict:
             if exists:
                 known += 1
                 continue
+            # Link vencido (404, "ya no está disponible"…): se guarda directo en
+            # Descartadas con el motivo, para que no vuelva a entrar y se pueda
+            # restaurar si hace falta.
+            is_expired = offer.get("link_status") == offer_links.VENCIDO
+            expired += int(is_expired)
             new_id = db.execute(
                 text("""
                     INSERT INTO job_offers (title, company, location, source, url, url_key, dedupe_key,
@@ -611,18 +631,20 @@ async def _run_internet(run_at) -> dict:
                                             cv_file_id,
                                             aviso_summary, url_verified, status, search_run_at,
                                             link_status, link_note, link_checked_at, url_previous,
-                                            created_at, updated_at)
+                                            auto_reason, created_at, updated_at)
                     VALUES (:title, :company, :location, :source, :url, :url_key, :dkey,
                             :posted_text, :score, :meets, :gaps, :reason, :cv_recommended,
                             :cv_file_id,
-                            :aviso_summary, :url_verified, 'result', :run_at,
-                            :link_status, :link_note, :run_at, :url_previous, :run_at, :run_at)
+                            :aviso_summary, :url_verified, :status, :run_at,
+                            :link_status, :link_note, :run_at, :url_previous, :auto_reason, :run_at, :run_at)
                     ON CONFLICT DO NOTHING
                     RETURNING id
                 """),
-                {**{k: v for k, v in offer.items() if k != "provincia"}, "dkey": dkey, "run_at": run_at},
+                {**{k: v for k, v in offer.items() if k != "provincia"}, "dkey": dkey, "run_at": run_at,
+                 "status": "dismissed" if is_expired else "result",
+                 "auto_reason": "vencida" if is_expired else None},
             ).fetchone()
-            if new_id:
+            if new_id and not is_expired:
                 inserted_ids.append(int(new_id[0]))
             else:
                 known += 1
@@ -636,6 +658,8 @@ async def _run_internet(run_at) -> dict:
         "low_score": low_score,
         "other_zone": other_zone,
         "broken_links": broken_links,
+        "excluded": excluded,
+        "expired": expired,
         "sources": len(sources),
     }
 
@@ -689,7 +713,49 @@ def archive_stale_results(days: int = STALE_RESULT_DAYS) -> int:
         db.commit()
     if res.rowcount:
         print(f"[job_search] {res.rowcount} resultados con más de {days} días pasaron a archivados")
+    try:
+        auto_clean_results()
+    except Exception as exc:
+        print(f"[job_search] No se pudo limpiar resultados: {exc!r}")
     return res.rowcount
+
+
+def auto_clean_results() -> dict:
+    """Saca solas de Resultados (con el motivo en auto_reason, se pueden restaurar):
+
+    - link vencido (offer_links: 404, redirige a listado, "ya no está
+      disponible") → Descartadas ('vencida');
+    - empresa excluida (Configuración → Empresas excluidas) → Descartadas
+      ('empresa_excluida'), también si estaban guardadas sin postulación.
+      Descartadas (no archivadas) para que se vea qué se sacó y por qué.
+
+    Corre todos los días (con archive_stale_results), después de cada búsqueda
+    y al agregar una empresa excluida."""
+    with Session(engine) as db:
+        expired = db.execute(text("""
+            UPDATE job_offers SET status = 'dismissed', auto_reason = 'vencida', updated_at = now()
+            WHERE status = 'result' AND link_status = :vencido
+        """), {"vencido": offer_links.VENCIDO}).rowcount
+        entries = exclusions.load(db, use_cache=False)
+        excluded_ids = []
+        if entries:
+            rows = db.execute(text("""
+                SELECT id, company, url, url_previous FROM job_offers
+                WHERE (status = 'result' OR (status = 'saved' AND COALESCE(application_status, 'pendiente') = 'pendiente'))
+                  AND auto_reason IS DISTINCT FROM 'restaurada'
+            """)).fetchall()
+            excluded_ids = [r[0] for r in rows
+                            if exclusions.match_company(entries, r[1], url=r[2] or r[3])]
+            if excluded_ids:
+                db.execute(text("""
+                    UPDATE job_offers SET status = 'dismissed', auto_reason = 'empresa_excluida', updated_at = now()
+                    WHERE id = ANY(:ids)
+                """), {"ids": excluded_ids})
+        db.commit()
+    if expired or excluded_ids:
+        print(f"[job_search] Limpieza: {expired} vencidas → Descartadas, "
+              f"{len(excluded_ids)} de empresas excluidas → Descartadas")
+    return {"expired": expired, "excluded": len(excluded_ids)}
 
 
 def _save_last_summary(summary: dict) -> None:
@@ -763,6 +829,12 @@ def update_offer(offer_id: int, payload) -> dict | None:
 
     if payload.status is not None:
         fields["status"] = payload.status
+        if current.get("auto_reason") and payload.status != current.get("status"):
+            # El usuario la movió: ya no es "la sacó el sistema". Si la restauró
+            # siendo de una empresa excluida, queda 'restaurada' para que la
+            # limpieza diaria no la vuelva a sacar.
+            fields["auto_reason"] = ("restaurada" if current.get("auto_reason") == "empresa_excluida"
+                                     and payload.status != "dismissed" else None)
         if payload.status == "saved" and not current.get("application_status") and payload.application_status is None:
             fields["application_status"] = "pendiente"
 

@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from sqlalchemy import text
 from sqlmodel import Session
 
-from modules import offer_text
+from modules import exclusions, offer_text
 from modules.database import engine, now_utc
 
 ALERT_LABEL_PREFIX = "Búsqueda laboral/Alertas"
@@ -862,7 +862,7 @@ def read_alerts(run_at: datetime | None = None) -> dict:
     truncated = len(pending) > MAX_MAILS_PER_SEARCH
 
     summary = {"mails_read": 0, "offers_found": 0, "new": 0, "merged": 0, "already_known": 0,
-               "other_zone": 0, "unreadable": 0, "truncated": truncated, "labels": len(selected),
+               "other_zone": 0, "unreadable": 0, "excluded": 0, "truncated": truncated, "labels": len(selected),
                "pending_after": max(len(pending) - MAX_MAILS_PER_SEARCH, 0), "window_days": WINDOW_DAYS}
     try:
         summary.update(_ignored_mails(service, selected, after, set(matched)))
@@ -871,6 +871,7 @@ def read_alerts(run_at: datetime | None = None) -> dict:
 
     # 2) Cada mail nuevo: parser del portal → ofertas (nada sale del servidor)
     with Session(engine) as db:
+        excluded_entries = exclusions.load(db, use_cache=False)
         for mid in new_ids:
             msg = service.users().messages().get(userId="me", id=mid, format="full").execute()
             payload = msg.get("payload", {})
@@ -902,6 +903,9 @@ def read_alerts(run_at: datetime | None = None) -> dict:
                 for offer in offers:
                     if in_zone(offer["location"], offer["title"]) is False:
                         summary["other_zone"] += 1
+                        continue
+                    if exclusions.match_company(excluded_entries, offer["company"], url=offer["url"]):
+                        summary["excluded"] += 1  # empresa excluida: ni se guarda
                         continue
                     result = _store_offer(db, offer, meta)
                     summary[{"new": "new", "merged": "merged", "known": "already_known"}[result]] += 1

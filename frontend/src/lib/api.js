@@ -302,3 +302,17 @@ export async function addCompanyDomain(domain, companyName) {
 export async function deleteCompanyDomain(domain) {
   return _sendJson(`/company-domains/${encodeURIComponent(domain)}`, 'DELETE');
 }
+
+// ── Empresas excluidas (no se les manda nada y sus ofertas no se muestran) ──
+
+export async function fetchExcludedCompanies() {
+  return getJson('/excluded-companies');
+}
+
+export async function addExcludedCompany(kind, value) {
+  return _sendJson('/excluded-companies', 'POST', { kind, value });
+}
+
+export async function deleteExcludedCompany(id) {
+  return _sendJson(`/excluded-companies/${id}`, 'DELETE');
+}

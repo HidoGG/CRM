@@ -328,6 +328,61 @@ def delete_company_domain(domain: str):
     return crm_service.delete_company_domain(domain)
 
 
+# ── Empresas excluidas (no se les manda nada y sus ofertas no se muestran) ──
+
+class ExcludedCompanyPayload(BaseModel):
+    kind: str
+    value: str
+
+
+def _apply_exclusions_in_background() -> None:
+    """Saca de la cola a los contactos y de Resultados a las ofertas de las
+    empresas excluidas. En segundo plano: la revisión DNS puede tardar."""
+    import threading
+    from modules import job_search
+
+    def run():
+        for fn in (crm_service.review_excluded_and_dead_domains, job_search.auto_clean_results):
+            try:
+                fn()
+            except Exception as exc:
+                print(f"[exclusions] Error aplicando exclusiones ({fn.__name__}): {exc!r}")
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+@app.get("/excluded-companies")
+def list_excluded_companies():
+    from modules import exclusions
+    from modules.database import get_session
+    with get_session() as s:
+        return exclusions.list_entries(s)
+
+
+@app.post("/excluded-companies")
+def add_excluded_company(payload: ExcludedCompanyPayload):
+    from modules import exclusions
+    from modules.database import get_session
+    try:
+        with get_session() as s:
+            exclusions.add_entry(s, payload.kind, payload.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _apply_exclusions_in_background()
+    with get_session() as s:
+        return exclusions.list_entries(s)
+
+
+@app.delete("/excluded-companies/{entry_id}")
+def delete_excluded_company(entry_id: int):
+    from modules import exclusions
+    from modules.database import get_session
+    with get_session() as s:
+        exclusions.delete_entry(s, entry_id)
+    with get_session() as s:
+        return exclusions.list_entries(s)
+
+
 @app.post("/contacts/{contact_id}/use-alternative-email")
 def use_alternative_email(contact_id: int):
     try:
