@@ -187,10 +187,10 @@ export function Worktray({
           <span style={{ fontSize: '1.1rem', flexShrink: 0 }}>✉</span>
           <div style={{ flex: 1 }}>
             <strong style={{ color: 'var(--text-primary)', fontSize: '0.92rem', display: 'block' }}>
-              Ciclo en curso: {timingCounts['enviados']} enviado{timingCounts['enviados'] !== 1 ? 's' : ''} / {(timingCounts['en_cola'] ?? 0) + (timingCounts['enviados'] ?? 0)} total
+              Ciclo en curso: {timingCounts['enviados']} ya recibieron el 1er mail / {(timingCounts['en_cola'] ?? 0) + (timingCounts['enviados'] ?? 0)} total
             </strong>
             <p style={{ margin: '2px 0 0', color: 'var(--text-muted)', fontSize: '0.81rem' }}>
-              Quedan {timingCounts['en_cola'] ?? 0} por enviar en este ciclo.
+              Quedan {timingCounts['en_cola'] ?? 0} esperando el 1er mail. Cada contacto tiene un mail programado: en Hoy, «Programados» los cuenta a todos.
             </p>
           </div>
           <button
@@ -203,7 +203,7 @@ export function Worktray({
               color: '#16a34a', whiteSpace: 'nowrap',
             }}
           >
-            Ver enviados
+            Ver los que esperan recordatorio
           </button>
         </div>
       )}
@@ -559,7 +559,7 @@ export function Worktray({
                               No hay correos programados para hoy.
                             </p>
                             <button type="button" className="ghost-button" onClick={() => onTimingFilterChange('en_cola')}>
-                              Ver toda la cola ({timingCounts['en_cola'] || 0})
+                              Ver los que esperan 1er mail ({timingCounts['en_cola'] || 0})
                             </button>
                           </>
                         ) : activeActionFilter === 'revisar' ? (

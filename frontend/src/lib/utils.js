@@ -20,8 +20,8 @@ export function defaultTabFilter(action) {
 
 const TAB_FILTER_LABELS = {
   hoy:               'Hoy',
-  en_cola:           'En cola',
-  enviados:          'Enviados',
+  en_cola:           'Esperan 1er mail',
+  enviados:          'Esperan recordatorio',
   todos:             'Todos',
   rebote_permanente: 'Rebote permanente',
   rebote_temporario: 'Rebote temporario',
@@ -43,8 +43,13 @@ export function artDayKey(value) {
 
 export function matchesTabFilter(contact, action, filter, { cycleStartedAt } = {}) {
   if (action === 'enviar') {
-    const isSentThisCycle = cycleStartedAt && contact.last_sent_at
-      && new Date(contact.last_sent_at) >= new Date(cycleStartedAt);
+    // "Ya recibió el 1er mail" = su próximo mail es el recordatorio (dato real
+    // de la cola). Antes era last_sent_at >= inicio del ciclo y un mail que
+    // salió minutos antes de empezar el ciclo figuraba como "no enviado".
+    const isSentThisCycle = contact.next_job_is_reminder != null
+      ? Boolean(contact.next_job_is_reminder)
+      : Boolean(cycleStartedAt && contact.last_sent_at
+        && new Date(contact.last_sent_at) >= new Date(cycleStartedAt));
 
     if (filter === 'enviados') return Boolean(isSentThisCycle);
     if (filter === 'en_cola') return !isSentThisCycle;

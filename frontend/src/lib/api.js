@@ -238,6 +238,26 @@ export async function searchJobOffers() {
   return res.json();
 }
 
+/** «Volver a evaluar»: busca de nuevo el aviso y devuelve { before, after } (no guarda). */
+export async function reevaluateJobOffer(id) {
+  const res = await apiFetch(`${API_BASE}/job-offers/${id}/reevaluate`, { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    if (res.status === 429) throw new Error('Volviste a evaluar muchas ofertas seguidas. Esperá un rato.');
+    throw new Error(err.detail || 'No se pudo volver a evaluar el aviso.');
+  }
+  return res.json();
+}
+
+export async function applyJobOfferReevaluation(id) {
+  const res = await apiFetch(`${API_BASE}/job-offers/${id}/reevaluate/apply`, { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'No se pudo aplicar la nueva evaluación.');
+  }
+  return res.json();
+}
+
 /** Panel "Etiquetas de Gmail": disponibles, elegidas y última alerta por portal. */
 export async function fetchGmailAlerts() {
   return getJson('/gmail-alerts');

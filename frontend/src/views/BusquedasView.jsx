@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { API_BASE, apiFetch, saveGmailAlertLabels, searchJobOffers, updateJobOffer } from '../lib/api';
+import { API_BASE, apiFetch, applyJobOfferReevaluation, reevaluateJobOffer, saveGmailAlertLabels, searchJobOffers, updateJobOffer } from '../lib/api';
 
 // Descarga autenticada del CV sugerido (un <a href> no manda la API key → 401).
 async function downloadCv(cvId, fileName) {
@@ -278,7 +278,25 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
 
   const [showGmailPanel, setShowGmailPanel] = useState(false);
   const [showNoHits, setShowNoHits] = useState(false);
-  const filtered = offers.filter((o) => matchesScoreFilter(o, scoreFilter));
+  // Filtros extra (solo en pantalla): nuevas de la última búsqueda, empresa y texto.
+  const [onlyNew, setOnlyNew] = useState(false);
+  const [companyFilter, setCompanyFilter] = useState('');
+  const [textFilter, setTextFilter] = useState('');
+  const companyOptions = useMemo(() => {
+    const counts = new Map();
+    for (const o of offers) {
+      const name = (o.company || 'Confidencial').trim();
+      counts.set(name, (counts.get(name) || 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'));
+  }, [offers]);
+  const newCount = lastRunAt ? offers.filter((o) => o.search_run_at === lastRunAt).length : 0;
+  const plainText = (v) => String(v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const filtered = offers.filter((o) => matchesScoreFilter(o, scoreFilter)
+    && (!onlyNew || (lastRunAt && o.search_run_at === lastRunAt))
+    && (!companyFilter || (o.company || 'Confidencial').trim() === companyFilter)
+    && (!textFilter.trim() || plainText(`${o.title} ${o.company} ${o.location}`).includes(plainText(textFilter.trim()))));
+  const extraFilters = onlyNew || companyFilter || textFilter.trim();
   // Ofertas de Gmail que no tienen ninguna palabra clave del perfil: van al final,
   // plegadas, para que no tapen las que sí tienen que ver.
   const noHits = filtered.filter((o) => isGmailOnly(o) && !(o.keyword_hits || []).length);
@@ -385,6 +403,36 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
               onClick={() => setScoreFilter(f)}
             />
           ))}
+          <span aria-hidden="true" style={{ width: 1, background: 'var(--border-faint)', margin: '0 4px' }} />
+          <FilterChip
+            label="Solo nuevas (última búsqueda)"
+            count={newCount}
+            active={onlyNew}
+            onClick={() => setOnlyNew((v) => !v)}
+          />
+          <select
+            aria-label="Filtrar por empresa"
+            value={companyFilter}
+            onChange={(e) => setCompanyFilter(e.target.value)}
+            style={{ borderRadius: 999, border: '1px solid var(--border)', background: 'var(--surface-raised)', color: 'var(--text-primary)', padding: '5px 10px', fontSize: '0.82rem' }}
+          >
+            <option value="">Todas las empresas</option>
+            {companyOptions.map(([name, n]) => <option key={name} value={name}>{name} ({n})</option>)}
+          </select>
+          <input
+            type="search"
+            aria-label="Buscar en los resultados"
+            placeholder="Buscar puesto, empresa o lugar…"
+            value={textFilter}
+            onChange={(e) => setTextFilter(e.target.value)}
+            style={{ borderRadius: 999, border: '1px solid var(--border)', background: 'var(--surface-input)', color: 'var(--text-primary)', padding: '5px 12px', fontSize: '0.82rem', minWidth: 200 }}
+          />
+          {extraFilters && (
+            <button type="button" className="ghost-button" style={{ fontSize: '0.8rem', padding: '4px 10px' }}
+              onClick={() => { setOnlyNew(false); setCompanyFilter(''); setTextFilter(''); }}>
+              Limpiar filtros
+            </button>
+          )}
         </div>
       )}
 
@@ -392,7 +440,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
         <EmptyState
           text={offers.length === 0
             ? 'No hay resultados pendientes. Tocá "Buscar" para traer ofertas nuevas.'
-            : 'No hay ofertas con esa nota.'}
+            : extraFilters ? 'No hay ofertas con esos filtros.' : 'No hay ofertas con esa nota.'}
         />
       )}
 
@@ -405,6 +453,7 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
                 Analizar en Asistente
               </SmallButton>
             )}
+            <ReevaluateButton offer={offer} />
             <SmallButton variant="primary" onClick={() => onSave(offer)} disabled={busyId === offer.id}>
               Guardar
             </SmallButton>
@@ -794,6 +843,7 @@ function SavedOfferCard({ offer, busy, onPatch, onRemove, onAnalyze }) {
               {offer.career_session_id ? 'Abrir en Asistente' : 'Analizar en Asistente'}
             </SmallButton>
           )}
+          <ReevaluateButton offer={offer} />
           <SmallButton variant="danger" onClick={onRemove} disabled={busy}>
             Quitar
           </SmallButton>
@@ -931,6 +981,78 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
 /** "Ver aviso" (+ aviso si el link no se pudo confirmar) o "Buscar en Google" si no hay link.
  *  Las de Gmail: el link vino del propio portal (no hace falta confirmarlo) y se
  *  agrega "Ver mail". No se ofrece "Buscar en Google" con datos sacados de un mail. */
+// «Volver a evaluar»: busca de nuevo el aviso en Google y propone nota y
+// requisitos nuevos; no cambia nada hasta que se toca «Aplicar».
+function ReevaluateButton({ offer }) {
+  const queryClient = useQueryClient();
+  const [state, setState] = useState('idle'); // idle | loading | proposal | applying
+  const [proposal, setProposal] = useState(null);
+  const [message, setMessage] = useState('');
+  if (!canUseAssistant(offer)) return null; // lo que vino solo de Gmail no va a la IA
+
+  async function run() {
+    setState('loading'); setMessage('');
+    try {
+      setProposal(await reevaluateJobOffer(offer.id));
+      setState('proposal');
+    } catch (err) {
+      setMessage(err.message); setState('idle');
+    }
+  }
+  async function apply() {
+    setState('applying');
+    try {
+      await applyJobOfferReevaluation(offer.id);
+      await queryClient.invalidateQueries({ queryKey: ['jobOffers'] });
+      setProposal(null); setState('idle'); setMessage('Listo: se aplicó la nueva evaluación.');
+    } catch (err) {
+      setMessage(err.message); setState('proposal');
+    }
+  }
+
+  const before = proposal?.before || {};
+  const after = proposal?.after || {};
+  const newGaps = splitLines(after.gaps);
+  return (
+    <>
+      <SmallButton onClick={run} disabled={state === 'loading' || state === 'applying'}>
+        {state === 'loading' ? 'Buscando el aviso… (~30 s)' : '🔄 Volver a evaluar'}
+      </SmallButton>
+      {message && <span style={{ width: '100%', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{message}</span>}
+      {proposal && (state === 'proposal' || state === 'applying') && (
+        <div style={{ width: '100%', display: 'grid', gap: 6, padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-subtle)', fontSize: '0.84rem' }}>
+          <strong>
+            Nueva evaluación: nota {before.score || '—'} → {after.score || '—'}
+            {before.score === after.score ? ' (igual)' : ''}
+          </strong>
+          {after.reason && <span>📌 {after.reason}</span>}
+          {newGaps.length > 0 && (
+            <div style={{ display: 'grid', gap: 2 }}>
+              {newGaps.map((g, i) => (
+                <span key={i}>{g.startsWith(CONFIRM_PREFIX) ? `❓ ${g.slice(CONFIRM_PREFIX.length)}` : `❌ ${g}`}</span>
+              ))}
+            </div>
+          )}
+          {after.aviso_summary && <span style={{ color: 'var(--text-muted)' }}>Lo que pide el aviso: {after.aviso_summary}</span>}
+          {['D', 'F'].includes(after.score) && offer.status === 'result' && (
+            <span style={{ color: 'var(--amber-text)' }}>
+              Si aplicás, sale de Resultados (ahí no se muestran las notas D y F).
+            </span>
+          )}
+          <div style={{ display: 'flex', gap: 6 }}>
+            <SmallButton variant="primary" onClick={apply} disabled={state === 'applying'}>
+              {state === 'applying' ? 'Aplicando…' : 'Aplicar'}
+            </SmallButton>
+            <SmallButton onClick={() => { setProposal(null); setState('idle'); }} disabled={state === 'applying'}>
+              Dejar como está
+            </SmallButton>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function ActionLinkButtons({ offer }) {
   const viewMail = offer.gmail_url
     ? <LinkButton href={offer.gmail_url} title="Abrir el mail original en Gmail">Ver mail</LinkButton>

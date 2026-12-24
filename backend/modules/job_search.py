@@ -22,6 +22,7 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
@@ -938,5 +939,96 @@ def update_offer(offer_id: int, payload) -> dict | None:
     sets = ", ".join(f"{k} = :{k}" for k in fields)
     with Session(engine) as db:
         db.execute(text(f"UPDATE job_offers SET {sets} WHERE id = :id"), {**fields, "id": offer_id})
+        db.commit()
+    return get_offer(offer_id)
+
+
+# ── "Volver a evaluar" un aviso (botón de la tarjeta) ────────────────────────
+# Busca de nuevo ESE aviso en Google (empresa + puesto + lugar) y lo evalúa con
+# las mismas reglas que "Buscar" (_EVAL_PROMPT + verify_meets + cap_score).
+# NO guarda: devuelve "antes → después"; el usuario elige Aplicar o dejarla.
+# Solo ofertas con datos de internet: lo que vino de un mail nunca va a la IA.
+
+_REEVAL_TTL = 30 * 60
+_REEVAL_PROPOSALS: dict[int, tuple[float, dict]] = {}
+_REEVAL_FIELDS = ("score", "meets", "gaps", "reason", "aviso_summary", "cv_recommended", "cv_file_id")
+
+
+class ReevaluateError(RuntimeError):
+    pass
+
+
+def _reeval_prompt(offer: dict) -> str:
+    where = offer.get("location") or "Neuquén / Río Negro"
+    return (
+        f"Buscá en Google el aviso de trabajo «{offer['title']}» de {offer.get('company') or 'empresa sin nombre'} "
+        f"en {where}, Argentina. Abrí el aviso (el sitio de la empresa o el portal) y copiá TODO lo que pide: "
+        "tareas, requisitos, cuáles son excluyentes u obligatorios, años de experiencia, títulos, licencias de "
+        "conducir, cursos, régimen y lugar. Incluí el link del aviso y la fecha de publicación original si aparece. "
+        "Si no encontrás ESE aviso, decilo y no inventes."
+    )
+
+
+async def reevaluate_offer(offer_id: int) -> dict:
+    from google.genai import types
+
+    offer = get_offer(offer_id)
+    if not offer:
+        raise ReevaluateError("No encontré la oferta.")
+    if offer.get("origin") == "gmail":
+        raise ReevaluateError("Esta oferta vino solo de una alerta de Gmail: por privacidad no se manda a la IA.")
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = await _client().aio.models.generate_content(
+                model=_MODEL_NAME, contents=_reeval_prompt(offer),
+                config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())],
+                                                   temperature=0.2),
+            )
+        except Exception as exc:
+            print(f"[job_search] Reevaluar #{offer_id} (intento {attempt + 1}): {exc!r}")
+            continue
+        if _grounding_uris(resp):
+            break
+        resp = None
+    if resp is None:
+        raise ReevaluateError("La IA no llegó a buscar el aviso en Google. Probá de nuevo en un rato.")
+    grounding = _grounding_uris(resp)
+    redirects = await asyncio.to_thread(_resolve_many, grounding)
+    results_text = resp.text or ""
+    for short, real in redirects.items():
+        results_text = results_text.replace(short, real)
+    verified_keys = {k for k in (_url_key_loose(u) for u in redirects.values()) if k}
+    with Session(engine) as db:
+        cvs = _cv_catalog(db)
+    items = await _evaluate(results_text, cvs)
+    cleaned = [c for c in (_clean_offer(i, verified_keys, redirects, cvs) for i in items) if c]
+    target = dedupe_key(offer.get("company"), offer.get("title"))
+    match = next((c for c in cleaned if dedupe_key(c["company"], c["title"]) == target), None)
+    if match is None and len(cleaned) == 1 and offer_text.company_key(cleaned[0]["company"]) == offer_text.company_key(offer.get("company")):
+        match = cleaned[0]
+    if match is None:
+        raise ReevaluateError("No encontré ese aviso en Google (puede que ya no esté publicado). No cambié nada.")
+    after = {k: match.get(k) for k in _REEVAL_FIELDS}
+    after["reason"] = (after.get("reason") or "") + " (🔄 vuelta a evaluar)"
+    after["reason"] = after["reason"].strip()
+    _REEVAL_PROPOSALS[offer_id] = (time.monotonic(), after)
+    return {"offer_id": offer_id, "before": {k: offer.get(k) for k in _REEVAL_FIELDS}, "after": after}
+
+
+def apply_reevaluation(offer_id: int) -> dict | None:
+    """Aplica la propuesta guardada por reevaluate_offer (30 min). None si venció."""
+    entry = _REEVAL_PROPOSALS.pop(offer_id, None)
+    if not entry or time.monotonic() - entry[0] > _REEVAL_TTL:
+        return None
+    after = entry[1]
+    with Session(engine) as db:
+        db.execute(text("""
+            UPDATE job_offers SET score = :score, meets = :meets, gaps = :gaps, reason = :reason,
+                   aviso_summary = COALESCE(NULLIF(:aviso_summary, ''), aviso_summary),
+                   cv_recommended = COALESCE(:cv_recommended, cv_recommended),
+                   cv_file_id = COALESCE(:cv_file_id, cv_file_id), ai_evaluated = TRUE, updated_at = now()
+            WHERE id = :id
+        """), {**after, "id": offer_id})
         db.commit()
     return get_offer(offer_id)
