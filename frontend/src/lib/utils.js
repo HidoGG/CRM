@@ -129,7 +129,21 @@ export function formatEstimatedSend(iso) {
   return `≈ ${when} ${ART_TIME.format(d)} hs`;
 }
 
-export function formatFollowUpLabel(value, scheduledAtIso, estimatedIso) {
+export function formatFollowUpLabel(value, scheduledAtIso, estimatedIso, note) {
+  // Una regla lo postergó (ej. «la empresa ya recibió 4 mails en 30 días»):
+  // el motivo completo va en note (tooltip / línea de abajo).
+  if (note && String(note).startsWith('En espera')) {
+    return `En espera · ${formatEstimatedSend(estimatedIso || scheduledAtIso)}`;
+  }
+  // Ya pasó la hora programada y no salió: decirlo, no mostrar «ahora» cada vez.
+  // (Si la estimación es más adelante, es el ritmo normal de 1 mail cada N
+  // minutos: no está atrasado.)
+  const now = Date.now();
+  const late = scheduledAtIso && now - new Date(scheduledAtIso).getTime() > 5 * 60_000
+    && (!estimatedIso || new Date(estimatedIso).getTime() - now < 2 * 60_000);
+  if (late) {
+    return `Atrasado (era ${formatEstimatedSend(scheduledAtIso).replace('≈ ', '')}) · sale en la próxima corrida`;
+  }
   if (estimatedIso) return `Envío ${formatEstimatedSend(estimatedIso)}`;
   if (!value) return 'Sin fecha';
   const dateValue = new Date(`${value}T00:00:00`);

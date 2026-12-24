@@ -460,8 +460,13 @@ export function Worktray({
                             <td style={{ padding: '5px 8px' }}>
                               <div style={{ display: 'grid', gap: 5 }}>
                                 <span style={{ display: 'inline-flex', borderRadius: 999, padding: '2px 8px', fontSize: '0.78rem', fontWeight: 600, background: followUpDue ? 'var(--red-bg)' : 'var(--surface-subtle)', color: followUpDue ? 'var(--red-text)' : 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                                  {formatFollowUpLabel(contact.follow_up_date, contact.next_job_scheduled_at, contact.next_job_estimated_at)}
+                                  {formatFollowUpLabel(contact.follow_up_date, contact.next_job_scheduled_at, contact.next_job_estimated_at, contact.next_job_note)}
                                 </span>
+                                {contact.next_job_note && String(contact.next_job_note).startsWith('En espera') && (
+                                  <span style={{ fontSize: '0.72rem', color: 'var(--amber-text)', lineHeight: 1.35 }}>
+                                    {contact.next_job_note}
+                                  </span>
+                                )}
                                 <div style={{ display: 'flex', gap: 4 }}>
                                   <input
                                     type="date"

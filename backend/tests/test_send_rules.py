@@ -226,3 +226,12 @@ def test_dominio_que_no_se_pudo_verificar_no_frena():
 def test_dominio_publico_no_se_revisa():
     gmail = {**OK_CONTACT, "email": "alguien@gmail.com"}
     assert evaluate_send(gmail, JOB, {**NO_STATS, "domain_accepts_mail": False}, R, NOW).ok
+
+
+def test_motivo_de_mail_postergado():
+    from datetime import datetime, timezone
+    from modules.crm_service import deferral_note
+    note = deferral_note("empresa_30_dias", {"company_sends_window": 4}, datetime(2026, 12, 28, 11, 0, tzinfo=timezone.utc))
+    assert note == ("En espera: la empresa ya recibió 4 mails en los últimos 30 días (máximo 2). "
+                    "Se reintenta el 28/12 08:00 hs.")
+    assert "un mail hoy" in deferral_note("dominio_hoy", {}, datetime(2026, 12, 28, 11, 0, tzinfo=timezone.utc))
