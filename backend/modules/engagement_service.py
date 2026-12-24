@@ -1398,6 +1398,28 @@ def _backfill_bounce_reasons(service) -> int:
     return updated
 
 
+REMINDER_LIST_MAX = 30
+_REMINDER_ACTION_TEXT = {"seguir": "seguimiento", "portal": "postular en el portal", "enviar": "enviar mail"}
+
+
+def reminder_text(due: list[dict], total: int, today) -> tuple[str, str]:
+    """Asunto y cuerpo del recordatorio (función pura, para los tests).
+    total = todos los vencidos; due = los primeros REMINDER_LIST_MAX."""
+    lines = [
+        f"- {c.get('company') or c.get('name') or c.get('email')} ({c.get('email')}) — "
+        f"{_REMINDER_ACTION_TEXT.get(c.get('next_action'), c.get('next_action'))} — vencía {c.get('follow_up_date')}"
+        for c in due
+    ]
+    more = total - len(due)
+    body = (
+        f"Tenés {total} seguimiento(s) vencido(s) o para hoy en el CRM:\n\n"
+        + "\n".join(lines)
+        + (f"\n… y {more} más (se ven todos en Operaciones)." if more > 0 else "")
+        + "\n\nEntrá a la bandeja de Operaciones para resolverlos."
+    )
+    return f"CRM: {total} seguimiento(s) pendiente(s) — {today.isoformat()}", body
+
+
 def send_daily_reminder() -> dict:
     """Envía a la propia casilla un resumen de seguimientos vencidos o del día."""
     from modules import gmail_service
@@ -1409,7 +1431,7 @@ def send_daily_reminder() -> dict:
     if not gmail_service.is_authorized():
         return {"sent": False, "reason": "Gmail no autorizado."}
 
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(_ART_TZ).date()  # el día de Argentina, no el de UTC
     with get_session() as session:
         # Evitar duplicados si el proceso se reinicia el mismo día
         last = session.execute(
@@ -1418,17 +1440,23 @@ def send_daily_reminder() -> dict:
         if last and last[0] == today.isoformat():
             return {"sent": False, "reason": "Recordatorio de hoy ya enviado."}
 
+        # 'descartar' NO es un seguimiento (antes aparecían 76 viejos y el mail
+        # siempre decía 30: era el tope de la lista, no el total).
+        where = """
+            WHERE next_action IN ('enviar', 'seguir', 'portal')
+              AND COALESCE(lower(status), '') <> 'sacar'
+              AND follow_up_date IS NOT NULL
+              AND follow_up_date <= :today
+        """
+        total = session.execute(text(f"SELECT count(*) FROM contacts {where}"), {"today": today}).scalar() or 0
         rows = session.execute(
-            text("""
+            text(f"""
                 SELECT name, email, company, next_action, follow_up_date
-                FROM contacts
-                WHERE next_action IN ('enviar', 'seguir', 'portal', 'descartar')
-                  AND follow_up_date IS NOT NULL
-                  AND follow_up_date <= :today
+                FROM contacts {where}
                 ORDER BY follow_up_date ASC
-                LIMIT 30
+                LIMIT :limit
             """),
-            {"today": today},
+            {"today": today, "limit": REMINDER_LIST_MAX},
         ).fetchall()
         due = [row_to_dict(r) for r in rows]
 
@@ -1439,20 +1467,11 @@ def send_daily_reminder() -> dict:
     if not to:
         return {"sent": False, "reason": "No se pudo determinar la casilla propia."}
 
-    lines = [
-        f"- {c['company'] or c['name'] or c['email']} ({c['email']}) — "
-        f"{c['next_action']} — vencía {c['follow_up_date']}"
-        for c in due
-    ]
-    body = (
-        f"Tenés {len(due)} seguimiento(s) vencido(s) o para hoy en el CRM:\n\n"
-        + "\n".join(lines)
-        + "\n\nEntrá a la bandeja de Operaciones para resolverlos."
-    )
+    subject, body = reminder_text(due, total, today)
     try:
         gmail_service.send_email(
             to=to,
-            subject=f"CRM: {len(due)} seguimiento(s) pendiente(s) — {today.isoformat()}",
+            subject=subject,
             body=body,
         )
     except Exception as exc:
@@ -1472,10 +1491,10 @@ def send_daily_reminder() -> dict:
             event_type="reminder.sent",
             entity_type="system",
             entity_id=None,
-            message=f"Recordatorio diario enviado ({len(due)} seguimientos)",
+            message=f"Recordatorio diario enviado ({total} seguimientos)",
         )
-    print(f"[engagement] Recordatorio diario enviado a {to} ({len(due)} items).")
-    return {"sent": True, "count": len(due)}
+    print(f"[engagement] Recordatorio diario enviado ({total} seguimientos).")
+    return {"sent": True, "count": total}
 
 
 def get_template_stats() -> dict:

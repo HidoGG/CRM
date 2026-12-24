@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Sidebar } from './components/layout/Sidebar';
 import { GmailBanner } from './components/layout/GmailBanner';
@@ -188,6 +189,9 @@ function AuthenticatedApp({ theme, toggleTheme }) {
   const [importing, setImporting] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [executingId, setExecutingId] = useState(null);
+  // Fechas de seguimiento guardándose, por contacto: guardar una no bloquea las demás
+  const [savingFollowUp, setSavingFollowUp] = useState({});
+  const queryClient = useQueryClient();
   const [editingFollowUp, setEditingFollowUp] = useState({});
   const [selectedWorktrayId, setSelectedWorktrayId] = useState(null);
   const [selectedHistory, setSelectedHistory] = useState([]);
@@ -483,9 +487,11 @@ function AuthenticatedApp({ theme, toggleTheme }) {
   }
 
   async function saveFollowUpDate(contact) {
-    if (executingId != null) return; // evita doble-click → doble ejecución
+    // Antes: si había OTRA acción en curso el clic se ignoraba sin avisar.
+    // Ahora solo se evita el doble clic sobre el mismo contacto.
+    if (savingFollowUp[contact.id]) return;
     const follow_up_date = editingFollowUp[contact.id] ?? contact.follow_up_date ?? '';
-    setExecutingId(contact.id);
+    setSavingFollowUp((current) => ({ ...current, [contact.id]: true }));
     try {
       const response = await apiFetch(`${API_BASE}/contacts/${contact.id}/execute`, {
         method: 'POST',
@@ -496,13 +502,22 @@ function AuthenticatedApp({ theme, toggleTheme }) {
         const errorBody = await response.json().catch(() => ({}));
         throw new Error(errorBody.detail || 'No se pudo guardar la fecha');
       }
-      setStatusMessage('Fecha de seguimiento actualizada.');
+      const result = await response.json().catch(() => ({}));
+      const label = contact.company || contact.name || contact.email;
+      setStatusMessage(`Fecha de seguimiento guardada${label ? ` (${label})` : ''}.`);
       setEditingFollowUp((current) => ({ ...current, [contact.id]: follow_up_date }));
-      await refresh('contacts');
+      // Se actualiza solo ese contacto en pantalla (antes se recargaban todos: lento).
+      const updated = result.contact || { follow_up_date };
+      queryClient.setQueryData(['contacts'], (list) =>
+        Array.isArray(list) ? list.map((c) => (c.id === contact.id ? { ...c, ...updated } : c)) : list);
     } catch (error) {
-      reportError(error, 'Error al guardar la fecha de seguimiento.');
+      reportError(error, `No se pudo guardar la fecha de ${contact.company || contact.email || 'este contacto'}.`);
     } finally {
-      setExecutingId(null);
+      setSavingFollowUp((current) => {
+        const next = { ...current };
+        delete next[contact.id];
+        return next;
+      });
     }
   }
 
@@ -676,6 +691,7 @@ function AuthenticatedApp({ theme, toggleTheme }) {
                 editingFollowUp={editingFollowUp}
                 onFollowUpChange={setEditingFollowUp}
                 onSaveFollowUp={saveFollowUpDate}
+                savingFollowUp={savingFollowUp}
                 selectedContactId={selectedWorktrayId}
                 onSelectContact={setSelectedWorktrayId}
                 selectedContact={actionableContacts.find((contact) => contact.id === selectedWorktrayId) || null}
