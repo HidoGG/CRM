@@ -265,9 +265,15 @@ def read_application_mails(run_at: datetime | None = None) -> dict:
             ).execute()
             headers = {h["name"].lower(): h["value"] for h in meta.get("payload", {}).get("headers", [])}
             found = parse_mail(headers.get("from", ""), headers.get("subject", ""), meta.get("snippet", ""))
-            if not found:
-                continue
             mail_date = datetime.fromtimestamp(int(meta.get("internalDate", "0")) / 1000, tz=timezone.utc)
+            if not found:
+                # No es una postulación ("Base general", novedades…): se anota
+                # como visto (sin datos) para no pedirlo de nuevo.
+                db.execute(text("""
+                    INSERT INTO application_mails (message_id, kind, title, mail_date)
+                    VALUES (:mid, 'otro', '', :date) ON CONFLICT (message_id) DO NOTHING
+                """), {"mid": mid, "date": mail_date})
+                continue
             db.execute(text("""
                 INSERT INTO application_mails (message_id, kind, title, company, mail_date)
                 VALUES (:mid, :kind, :title, :company, :date)
@@ -287,7 +293,8 @@ def match_pending() -> dict:
     with Session(engine) as db:
         apps = [dict(r._mapping) for r in db.execute(text("""
             SELECT message_id, kind, title, company, mail_date FROM application_mails
-            WHERE offer_id IS NULL ORDER BY mail_date NULLS FIRST
+            WHERE offer_id IS NULL AND kind IN ('confirmado', 'rechazado')
+            ORDER BY mail_date NULLS FIRST
         """)).fetchall()]
         if not apps:
             return {"offers_updated": 0, "confirmed": 0, "rejected": 0}

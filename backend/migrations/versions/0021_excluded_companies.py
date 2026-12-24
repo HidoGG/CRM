@@ -74,8 +74,10 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE IF NOT EXISTS application_mails (
             message_id  TEXT PRIMARY KEY,
-            kind        TEXT NOT NULL CHECK (kind IN ('confirmado', 'rechazado')),
-            title       TEXT NOT NULL,
+            -- 'otro' = coincidió con la búsqueda de Gmail pero no es una
+            -- postulación: se anota para no volver a pedirlo en cada búsqueda.
+            kind        TEXT NOT NULL CHECK (kind IN ('confirmado', 'rechazado', 'otro')),
+            title       TEXT NOT NULL DEFAULT '',
             company     TEXT,
             mail_date   TIMESTAMPTZ,
             offer_id    INTEGER,
