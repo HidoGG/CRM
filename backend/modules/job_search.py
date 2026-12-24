@@ -135,7 +135,7 @@ Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofert
     "provincia": "Neuquén" | "Río Negro" | "Otra",
     "portal": "LinkedIn / Bumeran / ...",
     "url": "el link de la oferta copiado TAL CUAL de los resultados (no lo armes ni lo modifiques; '' si no hay)",
-    "publicado": "fecha o antigüedad si aparece, si no ''",
+    "publicado": "fecha de publicación ORIGINAL del aviso si aparece; '' si solo está la fecha en que un sitio que junta avisos de otros (Jobeka, Jooble, Talent, Neuvoo, Trabajo.org…) lo copió",
     "score": "A" | "B" | "C" | "D" | "F",
     "cumple": [{"requisito": "requisito del aviso", "dato_del_perfil": "copia textual del perfil"}],
     "no_cumple": ["requisito clave que NO cumple", "..."],
@@ -168,8 +168,7 @@ def dedupe_key(company: str | None, title: str | None) -> str:
     (offer_text.core_title): sin paréntesis, sin el lugar y con las siglas
     desarrolladas, así "Operario de Taller" y "Operario de Taller Plottier,
     Neuquén" de la misma empresa son la misma oferta."""
-    company_words = _plain(re.sub(r"\(.*?\)", " ", company or "")).split()
-    return f"{company_words[0] if company_words else ''}|{offer_text.core_title(title)}"
+    return f"{offer_text.company_key(company)}|{offer_text.core_title(title)}"
 
 
 _TRACKING_PARAMS = re.compile(r"^(utm_.*|fbclid|gclid|refid|trackingid|ref|src|from|position|pagenum|trk.*)$", re.I)
@@ -335,6 +334,7 @@ def verify_reason(reason: str | None) -> str:
 
 
 EXCLUDING_PREFIX = "Excluyente: "
+_EXCLUDING_WORDS = re.compile(r"\b(excluyente|obligatori[oa]s?|indispensable|imprescindible)\b")
 
 
 def cap_score(score: str, gaps: list[str], excluding: list[str], aviso_summary: str) -> tuple[str, str]:
@@ -352,6 +352,9 @@ def cap_score(score: str, gaps: list[str], excluding: list[str], aviso_summary: 
     real_gaps = [g for g in gaps if not g.startswith(CONFIRM_PREFIX)]
     if real_gaps and order.index(cap) < order.index("B"):
         cap, why = "B", "hay requisitos que no cumplís"
+    # Ofertas viejas (sin excluyentes_no_cumple) o la IA que lo dejó en
+    # no_cumple: "Experiencia específica excluyente…", "Residencia obligatoria…"
+    excluding = list(excluding) + [g for g in real_gaps if _EXCLUDING_WORDS.search(offer_text.plain(g))]
     if excluding:
         cap, why = "C", "no cumplís un requisito excluyente"
     if order.index(score) < order.index(cap):
@@ -514,8 +517,26 @@ def _gmail_error_text(exc: Exception) -> str:
     if isinstance(exc, gmail_service.GmailAuthError):
         return "Gmail no está conectado: reconectalo en Configuración → Conexión y CVs."
     if isinstance(exc, gmail_service.GmailTemporaryError):
-        return "Gmail no respondió esta vez. Probá de nuevo en un rato."
-    return "No se pudieron leer las alertas de Gmail esta vez."
+        return "Gmail no respondió esta vez (se reintentó una vez). Probá de nuevo en un rato."
+    return f"No se pudieron leer las alertas de Gmail esta vez ({gmail_error_reason(exc)}; se reintentó una vez)."
+
+
+def gmail_error_reason(exc: BaseException) -> str:
+    """Motivo corto y sin datos de mails (no se muestra el texto del error, que
+    puede traer IDs o links): para la pantalla y para diagnosticar."""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    if status:
+        status = int(status)
+        if status == 429 or status == 403:
+            return f"Gmail limitó la cantidad de pedidos (código {status})"
+        if status >= 500:
+            return f"Gmail tuvo un error de su lado (código {status})"
+        return f"Gmail respondió con código {status}"
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "Gmail tardó demasiado en responder"
+    if isinstance(exc, (ConnectionError, OSError)):
+        return "se cortó la conexión con Gmail"
+    return f"error {type(exc).__name__}"
 
 
 async def run_search() -> dict:
@@ -524,7 +545,7 @@ async def run_search() -> dict:
     Si una de las dos falla, la otra igual guarda lo suyo. Solo es error si
     fallan las dos (o si internet falla y Gmail no tiene etiquetas elegidas).
     """
-    from modules import gmail_alerts
+    from modules import gmail_alerts, gmail_service
 
     if not _search_lock.acquire(blocking=False):
         raise SearchBusyError("Ya hay una búsqueda en curso. Esperá a que termine.")
@@ -542,6 +563,16 @@ async def run_search() -> dict:
             internet_error = str(internet) if isinstance(internet, NoGroundingError) else (
                 f"No se pudo completar la búsqueda en internet: {internet}")
             internet = None
+        if isinstance(gmail, BaseException) and not isinstance(gmail, gmail_service.GmailAuthError):
+            # Un corte de Gmail suele ser pasajero (24/12 13:22 falló y a los
+            # 3 min anduvo): un reintento. Seguro: los mails ya leídos se
+            # saltean por ID y las ofertas no se duplican.
+            print(f"[gmail_alerts] Error leyendo alertas, reintento en 5 s: {gmail!r}")
+            await asyncio.sleep(5)
+            try:
+                gmail = await asyncio.to_thread(gmail_alerts.read_alerts, run_at)
+            except Exception as exc:
+                gmail = exc
         if isinstance(gmail, BaseException):
             print(f"[gmail_alerts] Error leyendo alertas: {gmail!r}")
             gmail_error = _gmail_error_text(gmail)

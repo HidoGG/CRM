@@ -540,8 +540,17 @@ PORTALS: tuple[Portal, ...] = (
 )
 
 
+# Mails de un portal conocido que NO traen avisos: confirmación de que se creó
+# la alerta, códigos, etc. (Indeed: "Se ha activado tu alerta para empleos de…").
+_NOT_ALERT_SUBJECT = re.compile(
+    r"se ha activado tu alerta|alerta (?:de empleo )?(?:creada|activada|confirmada)|"
+    r"confirma(?:r)? tu (?:alerta|suscripcion|correo)|verify your email|your alert (?:has been|was) created")
+
+
 def identify_portal(sender: str, subject: str) -> Portal | None:
     address = parseaddr(sender or "")[1].lower()
+    if _NOT_ALERT_SUBJECT.search(_plain(subject)):
+        return None  # no es una alerta con avisos: no se arma ninguna tarjeta
     for portal in PORTALS:
         if address in portal.senders:
             if portal.subject_hints and not any(h in _plain(subject) for h in portal.subject_hints):
@@ -812,8 +821,13 @@ def _ignored_mails(service, selected: list[dict], after: str, matched: set[str])
 
     Solo se piden el remitente y el asunto (format=metadata) de los
     MAX_IGNORED_DETAILS más nuevos: el cuerpo no se descarga."""
+    from modules import application_mails
+
     labeled = _list_ids(service, f"({_labels_query(selected)}) {after}")
-    ignored = [mid for mid in labeled if mid not in matched]
+    # Los avisos de postulación ("recibimos tu postulación") los lee
+    # application_mails: no son "mails que no se usaron".
+    applications = set(_list_ids(service, f"({_labels_query(selected)}) ({application_mails.gmail_query()}) {after}"))
+    ignored = [mid for mid in labeled if mid not in matched and mid not in applications]
     items = []
     for mid in ignored[:MAX_IGNORED_DETAILS]:
         meta = service.users().messages().get(

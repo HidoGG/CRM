@@ -382,3 +382,11 @@ def test_mails_ignorados_agrupados_por_remitente():
     result = ga.summarize_ignored(items)
     assert result[0] == {"sender": "no_reply@bumeran.com", "subject": "gabriel, este es tu resumen semanal", "count": 2}
     assert result[1]["sender"] == "x@empresa.com"
+
+
+def test_aviso_de_alerta_activada_no_es_alerta():
+    from modules.gmail_alerts import identify_portal
+    assert identify_portal("Indeed <donotreply@jobalert.indeed.com>",
+                           "Se ha activado tu alerta para empleos de petróleo en Añelo, Neuquén") is None
+    assert identify_portal("Indeed <donotreply@jobalert.indeed.com>",
+                           "Operador de planta en YPF y 3 empleos más") is not None

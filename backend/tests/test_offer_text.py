@@ -26,3 +26,13 @@ def test_puestos_distintos_siguen_distintos():
 def test_core_title_nunca_vacio():
     assert ot.core_title("Neuquén") == "neuquen"
     assert ot.core_title("") == ""
+
+
+def test_alias_de_empresas():
+    from modules.offer_text import company_key
+    from modules.job_search import dedupe_key
+    assert company_key("Schlumberger") == company_key("SLB") == "slb"
+    assert company_key("Pan American Energy") == "pae"
+    assert company_key("H&P") == company_key("Helmerich & Payne (H&P)") == "hp"
+    assert company_key("YPF S.A.") == "ypf"
+    assert dedupe_key("Schlumberger", "Soldador de Mantenimiento") == dedupe_key("SLB", "Soldador de Mantenimiento")

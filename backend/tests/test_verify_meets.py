@@ -80,3 +80,23 @@ def test_experiencia_en_vaca_muerta_no_es_del_perfil():
     assert meets == [] and "Comodoro Rivadavia" in confirm[0]
     assert "Comodoro Rivadavia" in _vr("Encaja: tiene experiencia en Vaca Muerta en pulling.")
     assert _vr("Encaja por su experiencia en pulling.") == "Encaja por su experiencia en pulling."
+
+
+def test_excluyente_u_obligatorio_escrito_en_no_cumple():
+    assert cap_score("B", ["Experiencia específica excluyente en actuadores"], [], _SUMMARY)[0] == "C"
+    assert cap_score("B", ["Residencia obligatoria en Rincón de los Sauces"], [], _SUMMARY)[0] == "C"
+    # en "A confirmar" no cuenta (no se sabe si lo cumple)
+    assert cap_score("B", ["A confirmar: curso obligatorio de manejo"], [], _SUMMARY) == ("B", "")
+
+
+def test_motivo_de_error_de_gmail_sin_datos():
+    from modules.job_search import gmail_error_reason
+
+    class Resp:
+        status = 429
+    class HttpError(Exception):
+        resp = Resp()
+    assert "limitó" in gmail_error_reason(HttpError("https://gmail/…/messages/abc"))
+    assert gmail_error_reason(TimeoutError()) == "Gmail tardó demasiado en responder"
+    assert gmail_error_reason(ConnectionResetError()) == "se cortó la conexión con Gmail"
+    assert gmail_error_reason(ValueError("x")) == "error ValueError"

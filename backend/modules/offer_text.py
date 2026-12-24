@@ -100,3 +100,24 @@ def core_title(title: str | None) -> str:
         words.pop()
     core = " ".join(words).strip()
     return core or plain(title)
+
+
+# La misma empresa con otro nombre según el portal (SLB en su alerta,
+# "Schlumberger" en Indeed). Clave = 1ra palabra sin acentos → la que se usa.
+COMPANY_ALIASES = {
+    "schlumberger": "slb",
+    "pan": "pae",            # Pan American Energy
+    "panamerican": "pae",
+    "helmerich": "hp",       # Helmerich & Payne / H&P
+}
+
+
+def company_key(company: str | None) -> str:
+    """1ra palabra de la empresa (sin paréntesis ni acentos), con los alias:
+    "Schlumberger" y "SLB" → "slb"; "H&P" y "Helmerich & Payne (H&P)" → "hp"."""
+    words = plain(re.sub(r"\(.*?\)", " ", company or "")).split()
+    if not words:
+        return ""
+    if words[:2] == ["h", "p"]:
+        return "hp"
+    return COMPANY_ALIASES.get(words[0], words[0])

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { API_BASE, apiFetch, derivationAction, updateJobOffer } from '../lib/api';
-import { useJobOffers, useMetrics } from '../lib/queries';
+import { useContacts, useEmailJobs, useJobOffers, useMetrics } from '../lib/queries';
 import { APPLICATION_STATUS_LABEL, daysSinceContact } from '../lib/jobOffers';
 import { formatEstimatedSend } from '../lib/utils';
 
@@ -77,6 +77,10 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
   const metricsData = metricsQuery.data;
   // Mientras llega la primera respuesta hay datos provisorios en 0: no mostrarlos como reales.
   const metricsLoading = metricsQuery.isPlaceholderData;
+  // Las listas de abajo salen de los contactos y la cola (misma caché que AppShell).
+  const contactsLoading = useContacts().isPlaceholderData;
+  const jobsLoading = useEmailJobs().isPlaceholderData;
+  const listsLoading = metricsLoading || contactsLoading || jobsLoading;
   const stats = useMemo(() => {
     const m = metricsData?.[viewMode] || {};
     return {
@@ -304,6 +308,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         {/* Columna 1 — Rebotes */}
         <DetailPanel
           title="Casillas que rebotaron"
+          loading={listsLoading}
           count={stats.bouncedContacts}
           emptyMsg="Sin rebotes detectados. Presioná Sincronizar Gmail en Configuración para verificar."
           countColor="var(--red-text)"
@@ -337,6 +342,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         {/* Columna 2 — Cola de envíos */}
         <DetailPanel
           title="Cola de envíos"
+          loading={listsLoading}
           count={stats.pending}
           emptyMsg="No hay emails en cola. Los envíos programados aparecerán aquí."
           countColor="var(--amber-text)"
@@ -370,6 +376,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         {/* Columna 3 — Respuestas sin revisar */}
         <DetailPanel
           title="Respuestas recibidas"
+          loading={listsLoading}
           count={recentReplied.length}
           emptyMsg="Sin respuestas pendientes de revisar. Aparecerán aquí cuando alguien conteste."
           countColor="var(--green-text)"
@@ -694,8 +701,9 @@ function LegendItem({ color, label, value, pct }) {
   );
 }
 
-function DetailPanel({ title, count, emptyMsg, countColor, countBg, children }) {
-  const hasContent = Array.isArray(children) ? children.some(Boolean) : Boolean(children);
+function DetailPanel({ title, count, emptyMsg, countColor, countBg, children, loading = false }) {
+  const hasContent = !loading && (Array.isArray(children) ? children.some(Boolean) : Boolean(children));
+  if (loading) { count = '…'; emptyMsg = 'Cargando…'; }
   return (
     <section className="card" style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
