@@ -459,7 +459,18 @@ function SearchSummary({ summary, saved = false }) {
     warnings.push('Gmail: todavía no elegiste etiquetas. Tocá «✉️ Etiquetas de Gmail».');
   }
   if (gmail?.truncated) {
-    warnings.push('Gmail: había más de 30 mails nuevos. Los que faltan se leen en la próxima búsqueda.');
+    const left = gmail.pending_after ? ` (quedan ${gmail.pending_after})` : '';
+    warnings.push(`Gmail: había muchos mails sin leer${left}. Volvé a tocar «Buscar» para leer los que faltan.`);
+  }
+  if (gmail?.ignored) {
+    const senders = (gmail.ignored_senders || [])
+      .map((s) => `${s.sender}${s.count > 1 ? ` (${s.count})` : ''}: «${s.subject}»`)
+      .join(' · ');
+    warnings.push(
+      `Gmail: ${plural(gmail.ignored, 'mail etiquetado no se leyó', 'mails etiquetados no se leyeron')} ` +
+      `porque no ${gmail.ignored === 1 ? 'es una alerta' : 'son alertas'} de un portal conocido` +
+      (senders ? ` — ${senders}` : '') + '.',
+    );
   }
 
   return (

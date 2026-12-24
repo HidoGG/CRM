@@ -7,7 +7,10 @@ links) se manda a una IA. Todo se procesa acá, con reglas fijas:
   "Búsqueda laboral/Alertas" (nunca la bandeja completa, ni "Respuestas" ni
   "Postulaciones"). Y dentro de ellas, solo los mails de los portales
   conocidos (búsqueda de Gmail por remitente/asunto): los códigos de acceso o
-  los "ya recibieron tu postulación" ni siquiera se descargan.
+  los "ya recibieron tu postulación" ni siquiera se descargan. De los demás
+  mails de esas etiquetas solo se piden remitente y asunto, para avisar en el
+  resumen que se ignoraron (y por qué).
+- Ventana fija de 30 días + IDs ya procesados: un mail etiquetado tarde se lee igual.
 - Un parser por portal saca puesto, empresa, lugar y link del HTML.
 - El servidor NO abre ningún link: en Bumeran e Indeed los links de rastreo son
   opacos (podrían ser "darse de baja"); se guarda tal cual el del aviso. SLB y
@@ -35,8 +38,13 @@ from modules import offer_text
 from modules.database import engine, now_utc
 
 ALERT_LABEL_PREFIX = "Búsqueda laboral/Alertas"
-MAX_MAILS_PER_SEARCH = 30
-FIRST_RUN_DAYS = 15
+MAX_MAILS_PER_SEARCH = 50
+# Ventana FIJA: cada búsqueda mira los mails de los últimos 30 días y saltea por
+# ID los ya procesados. Antes se cortaba desde la última lectura, y un mail
+# viejo que se etiquetaba después no se leía nunca (Gmail filtra por la fecha
+# de llegada, no por la de la etiqueta).
+WINDOW_DAYS = 30
+MAX_IGNORED_DETAILS = 10   # cuántos mails ignorados se detallan (remitente + asunto)
 STALE_ALERT_DAYS = 14
 
 _SETTING_LABELS = "gmail_alert_labels"            # JSON [{"id": ..., "name": ...}]
@@ -345,29 +353,190 @@ def parse_indeed(html: str, subject: str = "") -> list[dict]:
     return [_offer(title, company, location, url)]
 
 
+_POSTED_RE = re.compile(r"^(hace |recien |publicado|nuevo$|nueva$|ayer$|hoy$)")
+
+
+def _indeed_job_url(href: str) -> str | None:
+    """Link de rastreo de Indeed → link fijo del aviso ("…/viewjob?jk=<id>").
+
+    El de rastreo cambia en cada mail (tk=, qd=, bb=…); el número `jk` es el
+    del aviso. Se arma sin abrir nada: así el mismo aviso de dos mails es el
+    mismo link y no se duplica."""
+    jk = _query_param(href, "jk")
+    if not jk or not re.fullmatch(r"[0-9a-fA-F]{8,32}", jk):
+        return None
+    host = _host(href)
+    base = host if host.endswith("indeed.com") else "ar.indeed.com"
+    return f"https://{base}/viewjob?jk={jk.lower()}"
+
+
+def parse_indeed_jobalert(html: str, subject: str = "") -> list[dict]:
+    """Alerta de empleo (donotreply@jobalert.indeed.com, dic. 2026): de 1 a 8
+    avisos. Cada uno es un link con `jk=` y el puesto; después vienen la empresa,
+    el lugar y la antigüedad ("hace 4 días", "Recién publicado"). El asunto
+    nombra un solo aviso: no se usa."""
+    tok = _tokenize(html)
+    offers, seen = [], set()
+    for a in tok.anchors:
+        url = _indeed_job_url(a.href)
+        title = " ".join(a.texts).strip()
+        if not url or not title or url in seen:
+            continue
+        seen.add(url)
+        following = [t for t in tok.texts[a.end:a.end + 6] if t.strip()]
+        company, location, posted = "", "", ""
+        rest = following[:]
+        if rest and re.search(r"\s[·•]\s", rest[0]):
+            # A veces viene junto: "YPF · Neuquén, Neuquén"
+            company = re.split(r"\s+[·•]\s+", _clean(rest[0]))[0]
+        elif rest and not _looks_location(clean_location(rest[0])):
+            company = rest.pop(0)
+        for t in rest[:3]:
+            candidate = clean_location(t)
+            if not location and _looks_location(candidate):
+                location = candidate
+            elif not posted and _POSTED_RE.match(_plain(t)):
+                posted = t
+        offers.append(_offer(title, company, location, url, posted))
+    return offers
+
+
+def parse_slb_eightfold(html: str, subject: str = "") -> list[dict]:
+    """Alerta de SLB desde noreply@eightfold.ai (dic. 2026): "N new job(s) for…".
+    Cada aviso es un link a slb.eightfold.ai/careers/<id> con el puesto; el
+    lugar es el texto siguiente ("Neuquen, Argentina")."""
+    tok = _tokenize(html)
+    offers, seen = [], set()
+    for a in tok.anchors:
+        if not _host_is(a.href, "slb.eightfold.ai"):
+            continue
+        match = re.search(r"/careers/(\d{6,})", urlparse(a.href).path)
+        title = " ".join(a.texts).strip()
+        if not match or not title or match.group(1) in seen:
+            continue
+        seen.add(match.group(1))
+        after = tok.texts[a.end] if a.end < len(tok.texts) else ""
+        location = after if _looks_location(after) else ""
+        offers.append(_offer(title, "SLB", location, f"https://slb.eightfold.ai/careers/{match.group(1)}"))
+    return offers
+
+
+def parse_slb_any(html: str, subject: str = "") -> list[dict]:
+    """SLB manda con dos formatos (careers.slb.com hasta nov. 2026, eightfold después)."""
+    return parse_slb_eightfold(html, subject) or parse_slb(html, subject)
+
+
+# "[Neuquen], AR" / "Neuquen, AR" al final del texto de jobs2web (PAE, Pluspetrol)
+_J2W_TAIL = re.compile(r"^\[?(?P<city>[^\]\[,]+)\]?\s*,\s*AR$", re.I)
+
+
+def _split_jobs2web(label: str) -> tuple[str, str]:
+    """Texto del link de jobs2web → (puesto, lugar). Formatos vistos (dic. 2026):
+
+    PAE:        "Ingeniero/a de Completion & Workover - Neuquén - [Neuquen], AR"
+    Pluspetrol: "SSR REAL TIME DRILLING OPS ENGINEER - Argentina"
+    """
+    parts = [p.strip() for p in label.split(" - ") if p.strip()]
+    city = ""
+    if len(parts) >= 2:
+        tail = _J2W_TAIL.match(parts[-1])
+        if tail:
+            city = tail.group("city").strip()
+            parts = parts[:-1]
+        elif _plain(parts[-1]) in ("argentina", "ar"):
+            # Solo el país: el lugar queda "sin dato" (in_zone → None, no se
+            # descarta). "Argentina" como lugar contaría como otra zona.
+            parts = parts[:-1]
+    if len(parts) >= 2 and city and _plain(parts[-1]) == _plain(city):
+        city = parts[-1]  # tiene los acentos bien puestos ("Neuquén")
+        parts = parts[:-1]
+    return " - ".join(parts) or label, city
+
+
+def _jobs2web_parser(company: str, splitter: Callable[[str], tuple[str, str]] = _split_jobs2web):
+    """Las alertas de jobs2web (SAP SuccessFactors) son iguales en todas las
+    empresas: links con class "agentjoblink". El link se guarda sin los
+    parámetros (eid=, refid=… cambian en cada mail): queda el número del aviso,
+    así la alerta diaria y la semanal del mismo puesto son la misma oferta."""
+    def parse(html: str, subject: str = "") -> list[dict]:
+        offers, seen = [], set()
+        for a in _tokenize(html).anchors:
+            if "agentjoblink" not in (a.attrs.get("class") or "") or not a.texts:
+                continue
+            url = a.href.split("?")[0] if a.href.startswith("http") else None
+            if url in seen:
+                continue
+            seen.add(url)
+            title, location = splitter(" ".join(a.texts))
+            offers.append(_offer(title, company, location, url))
+        return offers
+    return parse
+
+
+_WEATHERFORD_SKIP = {"see all opportunities", "unsubscribe", "view in browser", "click here"}
+
+
+def parse_weatherford(html: str, subject: str = "") -> list[dict]:
+    """"New job opportunities at Weatherford" (Oracle Cloud): cada puesto es un
+    link de rastreo con el nombre. No trae el lugar ni un número de aviso."""
+    offers, seen = [], set()
+    for a in _tokenize(html).anchors:
+        title = " ".join(a.texts).strip()
+        if (not title or _plain(title) in _WEATHERFORD_SKIP or not _host_is(a.href, "oraclecloud.com")
+                or _plain(title) in seen):
+            continue
+        seen.add(_plain(title))
+        offers.append(_offer(title, "Weatherford", "", a.href))
+    return offers
+
+
 @dataclass(frozen=True)
 class Portal:
     id: str
     name: str
     senders: tuple[str, ...]
     query: str                      # búsqueda de Gmail que trae SOLO las alertas
-    subject_hint: str | None        # texto que tiene que estar en el asunto
+    subject_hints: tuple[str, ...]  # el asunto tiene que tener alguno (vacío = cualquiera)
     parser: Callable[[str, str], list[dict]]
+    # Remitente → parser propio (cuando un portal manda con formatos distintos)
+    sender_parsers: tuple[tuple[str, Callable[[str, str], list[dict]]], ...] = ()
 
+    def parser_for(self, sender: str) -> Callable[[str, str], list[dict]]:
+        address = parseaddr(sender or "")[1].lower()
+        return dict(self.sender_parsers).get(address, self.parser)
+
+
+_PAE_SENDER = "panenergyp-jobnotification@noreply12.jobs2web.com"
+_PLUSPETROL_SENDER = "pluspetr02-jobnotification@noreply62.jobs2web.com"
 
 PORTALS: tuple[Portal, ...] = (
     Portal("bumeran", "Bumeran", ("no_reply@bumeran.com",),
-           '(from:no_reply@bumeran.com subject:"Postulate a")', "postulate a", parse_bumeran),
+           '(from:no_reply@bumeran.com subject:"Postulate a")', ("postulate a",), parse_bumeran),
     Portal("halliburton", "Halliburton", ("halliburton-jobnotification@noreply.jobs2web.com",),
-           "(from:halliburton-jobnotification@noreply.jobs2web.com)", None, parse_halliburton),
-    Portal("slb", "SLB", ("careers@careers.slb.com",),
-           '(from:careers@careers.slb.com subject:"job is a match")', "job is a match", parse_slb),
+           "(from:halliburton-jobnotification@noreply.jobs2web.com)", (), parse_halliburton),
+    # SLB: hasta nov. 2026 careers.slb.com; desde dic. 2026 eightfold.ai.
+    # confirm@eightfold.ai (códigos de verificación) no es alerta: queda afuera.
+    Portal("slb", "SLB", ("careers@careers.slb.com", "noreply@eightfold.ai"),
+           '((from:careers@careers.slb.com subject:"job is a match") OR '
+           '(from:noreply@eightfold.ai subject:(new job)))',
+           ("job is a match", "new job"), parse_slb_any),
     Portal("baker", "Baker Hughes", ("bakerhughes@myworkday.com",),
-           '(from:bakerhughes@myworkday.com subject:"Job Alert")', "job alert", parse_baker),
+           '(from:bakerhughes@myworkday.com subject:"Job Alert")', ("job alert",), parse_baker),
     Portal("computrabajo", "Computrabajo", ("alertas@computrabajo.com", "empleos_ar@computrabajo.com"),
-           "(from:alertas@computrabajo.com OR from:empleos_ar@computrabajo.com)", None, parse_computrabajo),
-    Portal("indeed", "Indeed", ("donotreply@match.indeed.com",),
-           "(from:donotreply@match.indeed.com)", None, parse_indeed),
+           "(from:alertas@computrabajo.com OR from:empleos_ar@computrabajo.com)", (), parse_computrabajo),
+    # Indeed: match.indeed.com = 1 aviso "para tu perfil" (puesto en el asunto);
+    # jobalert.indeed.com = alerta guardada con varios avisos (se lee el cuerpo).
+    Portal("indeed", "Indeed", ("donotreply@match.indeed.com", "donotreply@jobalert.indeed.com"),
+           "(from:donotreply@match.indeed.com OR from:donotreply@jobalert.indeed.com)", (), parse_indeed,
+           sender_parsers=(("donotreply@jobalert.indeed.com", parse_indeed_jobalert),)),
+    Portal("pae", "Pan American Energy", (_PAE_SENDER,), f"(from:{_PAE_SENDER})", (),
+           _jobs2web_parser("Pan American Energy")),
+    Portal("pluspetrol", "Pluspetrol", (_PLUSPETROL_SENDER,), f"(from:{_PLUSPETROL_SENDER})", (),
+           _jobs2web_parser("Pluspetrol")),
+    # El mismo remitente manda códigos, confirmaciones y rechazos: solo el asunto de alertas.
+    Portal("weatherford", "Weatherford", ("weatherford.careers@weatherford.com",),
+           '(from:weatherford.careers@weatherford.com subject:"new job opportunities")',
+           ("new job opportunities",), parse_weatherford),
 )
 
 
@@ -375,7 +544,7 @@ def identify_portal(sender: str, subject: str) -> Portal | None:
     address = parseaddr(sender or "")[1].lower()
     for portal in PORTALS:
         if address in portal.senders:
-            if portal.subject_hint and portal.subject_hint not in _plain(subject):
+            if portal.subject_hints and not any(h in _plain(subject) for h in portal.subject_hints):
                 return None
             return portal
     return None
@@ -610,12 +779,61 @@ def _store_offer(db: Session, offer: dict, meta: dict) -> str:
     return "new" if row else "known"
 
 
-def read_alerts(run_at: datetime | None = None) -> dict:
-    """Lee las alertas nuevas de las etiquetas elegidas y guarda las ofertas.
+def _list_ids(service, query: str, limit: int = 2000) -> list[str]:
+    """IDs de los mails que coinciden (más nuevos primero). No abre ninguno."""
+    ids: list[str] = []
+    page_token = None
+    while len(ids) < limit:
+        resp = service.users().messages().list(
+            userId="me", q=query, maxResults=100, pageToken=page_token,
+        ).execute()
+        ids += [m["id"] for m in resp.get("messages", [])]
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return ids[:limit]
 
-    La primera vez mira los últimos 15 días; después, desde la última lectura
-    completa (con 2 días de margen). Los mails ya procesados se saltean por ID.
-    Como mucho 30 mails por búsqueda: si quedan más, siguen la próxima vez.
+
+def summarize_ignored(items: list[dict]) -> list[dict]:
+    """[{sender, subject}] → agrupado por remitente: [{sender, subject, count}]
+    (el asunto es el del mail más nuevo). Función pura, para los tests."""
+    grouped: dict[str, dict] = {}
+    for item in items:
+        sender = parseaddr(item.get("sender") or "")[1].lower() or (item.get("sender") or "?")
+        entry = grouped.setdefault(sender, {"sender": sender, "subject": _clean(item.get("subject"))[:120],
+                                            "count": 0})
+        entry["count"] += 1
+    return sorted(grouped.values(), key=lambda e: -e["count"])
+
+
+def _ignored_mails(service, selected: list[dict], after: str, matched: set[str]) -> dict:
+    """Mails de las etiquetas elegidas que no son de un portal conocido (o son
+    de un portal, pero no una alerta: códigos, "resumen semanal"…).
+
+    Solo se piden el remitente y el asunto (format=metadata) de los
+    MAX_IGNORED_DETAILS más nuevos: el cuerpo no se descarga."""
+    labeled = _list_ids(service, f"({_labels_query(selected)}) {after}")
+    ignored = [mid for mid in labeled if mid not in matched]
+    items = []
+    for mid in ignored[:MAX_IGNORED_DETAILS]:
+        meta = service.users().messages().get(
+            userId="me", id=mid, format="metadata", metadataHeaders=["From", "Subject"],
+        ).execute()
+        headers = {h["name"].lower(): h["value"] for h in meta.get("payload", {}).get("headers", [])}
+        items.append({"sender": headers.get("from", ""), "subject": headers.get("subject", "")})
+    return {"ignored": len(ignored), "ignored_senders": summarize_ignored(items)}
+
+
+def read_alerts(run_at: datetime | None = None) -> dict:
+    """Lee las alertas de las etiquetas elegidas y guarda las ofertas.
+
+    Siempre mira los últimos WINDOW_DAYS días (ventana fija) y saltea por ID los
+    mails ya procesados: un mail viejo que se etiqueta más tarde igual se lee.
+    Como mucho MAX_MAILS_PER_SEARCH mails por búsqueda (los más nuevos primero):
+    si quedan más, siguen la próxima vez.
+
+    También cuenta los mails de esas etiquetas que NO son de un portal conocido
+    (solo remitente y asunto, sin abrirlos) para avisar que se ignoraron.
     """
     from modules import gmail_service
 
@@ -625,47 +843,31 @@ def read_alerts(run_at: datetime | None = None) -> dict:
         return {"skipped": "no_labels"}
     label_names = {l["id"]: l["name"] for l in selected}
 
-    with Session(engine) as db:
-        last_complete = _get_setting(db, _SETTING_LAST_COMPLETE)
-    since = run_at - timedelta(days=FIRST_RUN_DAYS)
-    if last_complete:
-        try:
-            since = datetime.fromisoformat(last_complete) - timedelta(days=2)
-        except ValueError:
-            pass
+    since = run_at - timedelta(days=WINDOW_DAYS)
+    after = f"after:{int(since.timestamp())}"
 
     service = gmail_service._build_service()
     account = gmail_service.get_profile_email()
-    query = f"({_labels_query(selected)}) ({_portals_query()}) after:{int(since.timestamp())}"
+    query = f"({_labels_query(selected)}) ({_portals_query()}) {after}"
 
     # 1) IDs que coinciden (sin abrir nada) y cuáles faltan procesar
-    new_ids: list[str] = []
-    truncated = False
-    page_token = None
+    matched = _list_ids(service, query)
     with Session(engine) as db:
-        while True:
-            resp = service.users().messages().list(
-                userId="me", q=query, maxResults=100, pageToken=page_token,
-            ).execute()
-            ids = [m["id"] for m in resp.get("messages", [])]
-            if ids:
-                done = {r[0] for r in db.execute(
-                    text("SELECT message_id FROM gmail_alert_messages WHERE message_id = ANY(:ids)"),
-                    {"ids": ids},
-                ).fetchall()}
-                for mid in ids:
-                    if mid in done:
-                        continue
-                    if len(new_ids) >= MAX_MAILS_PER_SEARCH:
-                        truncated = True
-                        break
-                    new_ids.append(mid)
-            page_token = resp.get("nextPageToken")
-            if truncated or not page_token:
-                break
+        done = {r[0] for r in db.execute(
+            text("SELECT message_id FROM gmail_alert_messages WHERE message_id = ANY(:ids)"),
+            {"ids": matched},
+        ).fetchall()} if matched else set()
+    pending = [mid for mid in matched if mid not in done]
+    new_ids = pending[:MAX_MAILS_PER_SEARCH]
+    truncated = len(pending) > MAX_MAILS_PER_SEARCH
 
     summary = {"mails_read": 0, "offers_found": 0, "new": 0, "merged": 0, "already_known": 0,
-               "other_zone": 0, "unreadable": 0, "truncated": truncated, "labels": len(selected)}
+               "other_zone": 0, "unreadable": 0, "truncated": truncated, "labels": len(selected),
+               "pending_after": max(len(pending) - MAX_MAILS_PER_SEARCH, 0), "window_days": WINDOW_DAYS}
+    try:
+        summary.update(_ignored_mails(service, selected, after, set(matched)))
+    except Exception as exc:  # el aviso es informativo: nunca corta la búsqueda
+        print(f"[gmail_alerts] No se pudieron contar los mails ignorados: {exc!r}")
 
     # 2) Cada mail nuevo: parser del portal → ofertas (nada sale del servidor)
     with Session(engine) as db:
@@ -685,7 +887,8 @@ def read_alerts(run_at: datetime | None = None) -> dict:
                 summary["mails_read"] += 1
                 html = _find_part(payload, "text/html") or ""
                 try:
-                    offers = portal.parser(html, subject) if html else []
+                    parser = portal.parser_for(headers.get("from", ""))
+                    offers = parser(html, subject) if html else []
                 except Exception as exc:  # un formato raro no corta la búsqueda
                     print(f"[gmail_alerts] No se pudo leer un mail de {portal.name}: {exc!r}")
                     offers = []
