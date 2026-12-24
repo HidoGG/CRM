@@ -285,12 +285,15 @@ function AuthenticatedApp({ theme, toggleTheme }) {
       actionScopedContacts
         .filter((contact) => matchesTabFilter(contact, activeActionFilter, activeTimingFilter, { cycleStartedAt }))
         .sort((left, right) => {
-          const leftFollowUp = left.follow_up_date
-            ? new Date(`${left.follow_up_date}T00:00:00`).getTime()
-            : Number.MAX_SAFE_INTEGER;
-          const rightFollowUp = right.follow_up_date
-            ? new Date(`${right.follow_up_date}T00:00:00`).getTime()
-            : Number.MAX_SAFE_INTEGER;
+          // Primero por la hora real del próximo mail (14:00 antes que 14:20);
+          // si no hay mail programado, por la fecha de seguimiento.
+          const when = (c) => {
+            const send = c.next_job_estimated_at || c.next_job_scheduled_at;
+            if (send) return new Date(send).getTime();
+            return c.follow_up_date ? new Date(`${c.follow_up_date}T00:00:00`).getTime() : Number.MAX_SAFE_INTEGER;
+          };
+          const leftFollowUp = when(left);
+          const rightFollowUp = when(right);
           const leftPriority = String(left.status || '').toLowerCase() === 'prioridad' ? 1 : 0;
           const rightPriority = String(right.status || '').toLowerCase() === 'prioridad' ? 1 : 0;
           return leftFollowUp - rightFollowUp || rightPriority - leftPriority || right.id - left.id;

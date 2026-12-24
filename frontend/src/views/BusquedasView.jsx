@@ -480,7 +480,8 @@ function SearchSummary({ summary, saved = false }) {
     warnings.push(
       `Gmail: ${plural(gmail.ignored, 'mail etiquetado no se leyó', 'mails etiquetados no se leyeron')} ` +
       `porque no ${gmail.ignored === 1 ? 'es una alerta' : 'son alertas'} de un portal conocido` +
-      (senders ? ` — ${senders}` : '') + '.',
+      (senders ? ` — ${senders}` : '') + '.' +
+      (gmail.ignored_before ? ` (Además hay ${gmail.ignored_before} que ya te avisé antes.)` : ''),
     );
   }
 
@@ -880,6 +881,13 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
                 <span key={`g${i}`} style={{ color: 'var(--text-secondary)' }}>❌ {g}</span>
               )
             ))}
+          </div>
+        )}
+
+        {offer.application_mail_at && offer.application_status !== 'postulado' && (
+          <div style={{ fontSize: '0.82rem', color: 'var(--amber-text)' }}>
+            📬 Ya te postulaste a un puesto con este título el {fmtDate(offer.application_mail_at)}
+            {' '}(según el mail de la empresa; puede ser otro aviso con el mismo nombre).
           </div>
         )}
 

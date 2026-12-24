@@ -31,7 +31,8 @@ from sqlmodel import Session
 from modules import offer_text
 from modules.database import engine, now_utc
 
-WINDOW_DAYS = 120
+WINDOW_DAYS = 365  # SLB: la postulación a «Equipment Operator» fue el 25/08 (a 121 días)
+OLDER_POSTING_DAYS = 30  # mail de postulación más viejo que esto respecto de la oferta → otro aviso
 MAX_MAILS_PER_RUN = 60
 
 
@@ -145,7 +146,18 @@ def _pampa(sender, subject, snippet):
                    m.group("t"), "Pampa Energía") if m else None
 
 
+def _slb(sender, subject, snippet):
+    # "Gabriel, we have received your application" / "We have received your
+    # application for Equipment Operator. We are currently reviewing it…"
+    if _addr(sender) != "careers@careers.slb.com":
+        return None
+    m = re.search(r"received your application for (?P<t>.+?)\.\s", snippet, re.I)
+    return _result("rechazado" if _REJECT_WORDS.search(snippet) else "confirmado",
+                   m.group("t"), "SLB") if m else None
+
+
 RULES: tuple[Rule, ...] = (
+    Rule("slb", '(from:careers@careers.slb.com subject:"received your application")', _slb),
     Rule("weatherford", '(from:weatherford.careers@weatherford.com (subject:"recent job application" OR subject:"Application Status Update"))', _weatherford),
     Rule("ypf", "(from:oportunidades@ypf.com subject:postulación)", _ypf),
     Rule("nov", '(subject:"NOV Careers" subject:"job application")', _nov),
@@ -212,8 +224,19 @@ def match_offer(app: dict, offers: list[dict]) -> int | None:
 _ADVANCED = {"en_proceso", "entrevista", "rechazado", "cerrado"}
 
 
-def plan_update(app_kind: str, offer: dict) -> dict | None:
+def is_older_posting(mail_date, offer: dict) -> bool:
+    """El mail de postulación es de bastante antes de que apareciera la oferta:
+    casi seguro es OTRO aviso con el mismo título (SLB publica «Equipment
+    Operator» varias veces por año). Entonces no se marca nada: la tarjeta solo
+    avisa «ya te postulaste a un puesto con este título el …»."""
+    seen = offer.get("seen_at")
+    return bool(mail_date and seen and mail_date < seen - timedelta(days=OLDER_POSTING_DAYS))
+
+
+def plan_update(app_kind: str, offer: dict, mail_date=None) -> dict | None:
     """Qué cambiar en la oferta. Función pura. None = no tocar."""
+    if is_older_posting(mail_date, offer):
+        return None
     current = offer.get("application_status")
     if current in _ADVANCED or offer.get("status") == "dismissed":
         return None  # estado que puso el usuario (o la descartó él): no se toca
@@ -303,7 +326,11 @@ def match_pending() -> dict:
         if not apps:
             return {"offers_updated": 0, "confirmed": 0, "rejected": 0}
         offers = [dict(r._mapping) for r in db.execute(text("""
-            SELECT id, title, company, status, application_status, applied_at FROM job_offers
+            SELECT o.id, o.title, o.company, o.status, o.application_status, o.applied_at,
+                   -- cuándo apareció: el mail de alerta (si vino de Gmail) o cuándo se guardó
+                   LEAST(o.created_at, (SELECT g.mail_date FROM gmail_alert_messages g
+                                        WHERE g.message_id = o.gmail_message_id)) AS seen_at
+            FROM job_offers o
         """)).fetchall()]
         by_id = {o["id"]: o for o in offers}
         for app in apps:
@@ -311,7 +338,7 @@ def match_pending() -> dict:
             if not offer_id:
                 continue
             offer = by_id[offer_id]
-            change = plan_update(app["kind"], offer)
+            change = plan_update(app["kind"], offer, app["mail_date"])
             db.execute(text("UPDATE application_mails SET offer_id = :oid, matched_at = now() WHERE message_id = :mid"),
                        {"oid": offer_id, "mid": app["message_id"]})
             if not change:
