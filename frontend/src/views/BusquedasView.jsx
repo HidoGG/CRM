@@ -811,7 +811,12 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
     : SCORE_STYLE[offer.score] || SCORE_STYLE.C;
   const meets = splitLines(offer.meets);
   const gaps = splitLines(offer.gaps);
-  const meta = [offer.location, offer.source, offer.posted_text].filter(Boolean).join(' · ');
+  // La fecha es la que muestra el portal: en los sitios que copian avisos de
+  // otros (Jobeka, Jooble…) es cuándo lo copiaron, no cuándo se publicó.
+  const postedText = offer.posted_text
+    ? `fecha del portal: ${offer.posted_text}`
+    : '';
+  const meta = [offer.location, offer.source, postedText].filter(Boolean).join(' · ');
   const fromInternet = offer.origin !== 'gmail';
   const fromGmail = offer.origin === 'gmail' || offer.origin === 'both';
   const hits = offer.keyword_hits || [];

@@ -174,8 +174,7 @@ def parse_mail(sender: str, subject: str, snippet: str) -> dict | None:
 # ── Comparar con las ofertas ─────────────────────────────────────────────────
 
 def _company_word(company: str | None) -> str:
-    words = offer_text.plain(re.sub(r"\(.*?\)", " ", company or "")).split()
-    return words[0] if words else ""
+    return offer_text.company_key(company)
 
 
 def match_offer(app: dict, offers: list[dict]) -> int | None:
@@ -230,6 +229,11 @@ def plan_update(app_kind: str, offer: dict) -> dict | None:
 
 
 # ── Gmail + base ─────────────────────────────────────────────────────────────
+
+def gmail_query() -> str:
+    """Búsqueda de Gmail de todos los avisos de postulación conocidos (sin fechas)."""
+    return _query()
+
 
 def _query() -> str:
     return " OR ".join(rule.query for rule in RULES)

@@ -33,6 +33,14 @@ export function prettifyTabFilter(filter) {
 }
 
 // cycleStartedAt: ISO string del inicio del ciclo actual (de /cycle endpoint)
+// "2026-12-24" en hora argentina (se puede comparar como texto).
+const ART_DAY_KEY = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Argentina/Buenos_Aires', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+export function artDayKey(value) {
+  return ART_DAY_KEY.format(value instanceof Date ? value : new Date(value));
+}
+
 export function matchesTabFilter(contact, action, filter, { cycleStartedAt } = {}) {
   if (action === 'enviar') {
     const isSentThisCycle = cycleStartedAt && contact.last_sent_at
@@ -41,12 +49,15 @@ export function matchesTabFilter(contact, action, filter, { cycleStartedAt } = {
     if (filter === 'enviados') return Boolean(isSentThisCycle);
     if (filter === 'en_cola') return !isSentThisCycle;
     if (filter === 'hoy') {
+      // Lo que manda es cuándo sale el próximo mail (hora estimada real, o la
+      // programada), en día argentino. Antes se miraba solo follow_up_date, que
+      // los contactos nuevos no tienen: "Hoy (0)" con mails saliendo hoy.
+      const nextSend = contact.next_job_estimated_at || contact.next_job_scheduled_at;
+      const todayKey = artDayKey(new Date());
+      if (nextSend) return artDayKey(nextSend) <= todayKey;
       if (isSentThisCycle) return false;
       if (!contact.follow_up_date) return false;
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const due = new Date(`${contact.follow_up_date}T00:00:00`);
-      return due.getTime() <= today.getTime();
+      return String(contact.follow_up_date).slice(0, 10) <= todayKey;
     }
     return true;
   }
