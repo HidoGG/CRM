@@ -815,6 +815,28 @@ def summarize_ignored(items: list[dict]) -> list[dict]:
     return sorted(grouped.values(), key=lambda e: -e["count"])
 
 
+_SETTING_IGNORED_SEEN = "gmail_alerts_ignored_seen"  # IDs de mails ignorados ya avisados (solo IDs)
+
+
+def _load_ignored_seen() -> set[str]:
+    with Session(engine) as db:
+        row = db.execute(text("SELECT value FROM system_settings WHERE key = :k"),
+                         {"k": _SETTING_IGNORED_SEEN}).fetchone()
+    try:
+        return set(json.loads(row[0])) if row and row[0] else set()
+    except (TypeError, ValueError):
+        return set()
+
+
+def _save_ignored_seen(ids: list[str]) -> None:
+    with Session(engine) as db:
+        db.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES (:k, :v)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"k": _SETTING_IGNORED_SEEN, "v": json.dumps(ids[:1000])})
+        db.commit()
+
+
 def _ignored_mails(service, selected: list[dict], after: str, matched: set[str]) -> dict:
     """Mails de las etiquetas elegidas que no son de un portal conocido (o son
     de un portal, pero no una alerta: códigos, "resumen semanal"…).
@@ -827,7 +849,10 @@ def _ignored_mails(service, selected: list[dict], after: str, matched: set[str])
     # Los avisos de postulación ("recibimos tu postulación") los lee
     # application_mails: no son "mails que no se usaron".
     applications = set(_list_ids(service, f"({_labels_query(selected)}) ({application_mails.gmail_query()}) {after}"))
-    ignored = [mid for mid in labeled if mid not in matched and mid not in applications]
+    all_ignored = [mid for mid in labeled if mid not in matched and mid not in applications]
+    # Solo se avisan los NUEVOS: antes se repetían los mismos 8 en cada búsqueda.
+    seen = _load_ignored_seen()
+    ignored = [mid for mid in all_ignored if mid not in seen]
     items = []
     for mid in ignored[:MAX_IGNORED_DETAILS]:
         meta = service.users().messages().get(
@@ -835,7 +860,9 @@ def _ignored_mails(service, selected: list[dict], after: str, matched: set[str])
         ).execute()
         headers = {h["name"].lower(): h["value"] for h in meta.get("payload", {}).get("headers", [])}
         items.append({"sender": headers.get("from", ""), "subject": headers.get("subject", "")})
-    return {"ignored": len(ignored), "ignored_senders": summarize_ignored(items)}
+    _save_ignored_seen(all_ignored)  # los que salen de la ventana de 30 días se olvidan solos
+    return {"ignored": len(ignored), "ignored_before": len(all_ignored) - len(ignored),
+            "ignored_senders": summarize_ignored(items)}
 
 
 def read_alerts(run_at: datetime | None = None) -> dict:

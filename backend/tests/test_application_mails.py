@@ -107,3 +107,18 @@ def test_casos_reales_de_la_prueba_en_seco():
 def test_descartada_por_el_usuario_no_se_revive():
     assert plan_update("confirmado", {"status": "dismissed", "application_status": None}) is None
     assert plan_update("confirmado", {"status": "archived", "application_status": None})["status"] == "saved"
+
+
+def test_slb_confirmacion():
+    app = parse_mail("SLB Careers <careers@careers.slb.com>", "Gabriel, we have received your application",
+                     "Hello Gabriel, We have received your application for Equipment Operator. We are currently "
+                     "reviewing it and will reach out again as soon as there is an update.")
+    assert app == {"kind": "confirmado", "title": "Equipment Operator", "company": "SLB"}
+
+
+def test_postulacion_vieja_es_otro_aviso():
+    from datetime import datetime, timezone
+    offer = {"status": "result", "application_status": None,
+             "seen_at": datetime(2026, 12, 5, tzinfo=timezone.utc)}
+    assert plan_update("confirmado", offer, datetime(2026, 8, 25, tzinfo=timezone.utc)) is None
+    assert plan_update("confirmado", offer, datetime(2026, 11, 27, tzinfo=timezone.utc))["application_status"] == "postulado"

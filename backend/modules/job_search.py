@@ -862,6 +862,9 @@ def list_offers(status: str) -> list[dict]:
         rows = db.execute(
             text(f"""
                 SELECT *,
+                       -- último mail de «recibimos tu postulación» cruzado con esta oferta
+                       (SELECT max(a.mail_date) FROM application_mails a
+                        WHERE a.offer_id = job_offers.id AND a.kind = 'confirmado') AS application_mail_at,
                        COALESCE(last_contact_at, applied_at) AS follow_up_base,
                        COALESCE(application_status = ANY(:fu_states)
                         AND COALESCE(last_contact_at, applied_at) <= now() - make_interval(days => :days),
