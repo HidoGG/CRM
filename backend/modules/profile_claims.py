@@ -129,6 +129,38 @@ def unbacked_terms(text: str | None, skip_lacks: bool = False) -> list[str]:
     return found
 
 
+# ── Experiencia "en Vaca Muerta" ─────────────────────────────────────────────
+# Su experiencia de pozo (DLS) fue en Comodoro Rivadavia: la IA a veces dice que
+# "tiene experiencia en Vaca Muerta" porque la oferta es de ahí.
+
+WELL_EXPERIENCE_PLACE = "Comodoro Rivadavia"
+_ZONES = (("Vaca Muerta", "vaca muerta"), ("Añelo", "anelo"), ("Cuenca Neuquina", "cuenca neuquina"),
+          ("Rincón de los Sauces", "rincon de los sauces"))
+_ZONE_EXPERIENCE_RE = re.compile(
+    r"\b(?:experiencia|experiencia previa|trabajo|trabajo previo|trabajado|trabajo en campo|trayectoria|"
+    r"conoce|conocimiento)\b[^.;,\n]{0,25}?\b(?:en|de)\s+(?:la\s+|el\s+|yacimientos?\s+de\s+)?"
+    r"(" + "|".join(t for _, t in _ZONES) + r")\b")
+
+
+def zone_experience_claims(text: str | None) -> list[str]:
+    """Zonas donde el texto dice que Gabriel TIENE experiencia y el perfil no
+    respalda (no cuenta "sin experiencia en Vaca Muerta", "pide experiencia…")."""
+    value = f" {plain(text)} "
+    found = []
+    for m in _ZONE_EXPERIENCE_RE.finditer(value):
+        if _LACK_CUES.search(value[max(0, m.start() - 40):m.start() + 1]):
+            continue
+        name = next(n for n, t in _ZONES if t == m.group(1))
+        if name not in found:
+            found.append(name)
+    return found
+
+
+def zone_note(zones: list[str]) -> str:
+    return (f"tu experiencia de pozo es en {WELL_EXPERIENCE_PLACE}, no en {' / '.join(zones)}"
+            if zones else "")
+
+
 # ── Asistente: aclaración automática al final de la respuesta ────────────────
 
 def assistant_notes(reply: str | None, email_body: str | None = None) -> str:

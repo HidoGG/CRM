@@ -91,7 +91,16 @@
           Solo se leen esas etiquetas; el contenido de esos correos se procesa en el servidor de la
           aplicación, no se envía a servicios de inteligencia artificial y no se guarda: solo se guardan
           el puesto, la empresa, el lugar, el link del aviso y el identificador del correo. La aplicación
-          no marca esos correos como leídos ni los mueve o borra.
+          no marca esos correos como leídos ni los mueve o borra. De los correos de esas etiquetas que
+          no son alertas de un portal conocido solo se leen el remitente y el asunto, para avisarle al
+          dueño cuáles no se pudieron usar.
+        </li>
+        <li>
+          Leer el remitente, el asunto y la vista previa (no el correo completo) de los avisos de
+          sistemas de empleo conocidos que confirman o rechazan una postulación (por ejemplo «Recibimos
+          tu postulación»), para marcar esa oferta como «Postulado» o «Rechazado» en la lista del dueño.
+          Esos datos se procesan en el servidor, no se envían a servicios de inteligencia artificial y
+          solo se guardan el puesto, la empresa, la fecha y el identificador del correo.
         </li>
       </ul>
       <p>No lee ni procesa otros correos con ningún otro fin.</p>
@@ -106,6 +115,10 @@
         <li>
           De las alertas de empleo de Gmail: solo el puesto, la empresa, el lugar y el link de cada
           oferta, y el identificador del correo (no su contenido).
+        </li>
+        <li>
+          De los avisos de postulación: el puesto, la empresa, la fecha, si fue confirmación o rechazo
+          y el identificador del correo (no su contenido).
         </li>
         <li>El permiso de acceso a Gmail, guardado de forma cifrada.</li>
       </ul>

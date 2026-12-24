@@ -73,6 +73,7 @@ export function Worktray({
   editingFollowUp,
   onFollowUpChange,
   onSaveFollowUp,
+  savingFollowUp = {},
   selectedContactId,
   onSelectContact,
   selectedContact,
@@ -472,11 +473,11 @@ export function Worktray({
                                   <button
                                     type="button"
                                     onClick={e => { e.stopPropagation(); onSaveFollowUp(contact); }}
-                                    disabled={executingId === contact.id}
+                                    disabled={executingId === contact.id || Boolean(savingFollowUp[contact.id])}
                                     className="ghost-button"
                                     style={{ padding: '3px 7px', fontSize: '0.76rem', whiteSpace: 'nowrap', flexShrink: 0 }}
                                   >
-                                    Guardar
+                                    {savingFollowUp[contact.id] ? 'Guardando…' : 'Guardar'}
                                   </button>
                                 </div>
                               </div>

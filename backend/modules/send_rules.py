@@ -72,7 +72,7 @@ class Verdict:
     ok: bool
     # respondio | mail_alternativo | rebote | fuera_de_cola | limite | espera
     # | fuera_de_oficina | dominio_hoy | empresa_rebota | empresa_respondio
-    # | empresa_30_dias
+    # | empresa_30_dias | empresa_excluida | dominio_sin_correo
     reason: str = ""
     # Con valor: reprogramar el envío para esa fecha. Sin valor: cancelarlo.
     retry_after: datetime | None = None
@@ -122,8 +122,18 @@ def evaluate_send(contact: dict, job: dict, stats: dict, rules: SendRules,
     if stats["sends"] >= rules.max_sends:
         return Verdict(False, "limite")
 
+    # Empresa excluida a mano (Configuración → Empresas excluidas): nunca.
+    if stats.get("company_excluded"):
+        return Verdict(False, "empresa_excluida")
+
     domain = email_domain(contact.get("email"))
     is_company = bool(domain) and domain not in PUBLIC_DOMAINS
+    # El dominio no existe o no recibe correo (revisión DNS justo antes de
+    # enviar). Vale aunque la casilla ya haya recibido mails o se la haya
+    # reactivado a mano: si el dominio murió, ninguna casilla existe.
+    # None = no se pudo verificar → no frena.
+    if is_company and stats.get("domain_accepts_mail") is False:
+        return Verdict(False, "dominio_sin_correo")
     if is_company and stats.get("domain_bounces") and not stats["sends"]:
         return Verdict(False, "empresa_rebota")
     if is_company and stats.get("company_replies"):

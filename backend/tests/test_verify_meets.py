@@ -38,3 +38,45 @@ def test_clean_offer_guarda_a_confirmar_en_gaps():
     assert offer["gaps"].split("\n") == [
         "3 años de experiencia", f"{CONFIRM_PREFIX}Carnet de grúa", f"{CONFIRM_PREFIX}Libreta sanitaria",
     ]
+
+
+# ── Etapa 4: tope a la nota y "experiencia en Vaca Muerta" ──────────────────
+
+from modules.job_search import EXCLUDING_PREFIX, cap_score, verify_meets as _vm, verify_reason as _vr
+from modules import profile_claims as _pc
+
+_SUMMARY = "Operario de pulling para Añelo. Requisitos: secundario completo, experiencia en pulling, licencia."
+
+
+def test_excluyente_que_no_cumple_baja_a_C():
+    assert cap_score("A", [f"{EXCLUDING_PREFIX}Licencia profesional"], ["Licencia profesional"], _SUMMARY) == (
+        "C", "nota ajustada de A a C: no cumplís un requisito excluyente")
+    # si ya era C o peor no se toca
+    assert cap_score("D", ["x"], ["x"], _SUMMARY) == ("D", "")
+
+
+def test_requisito_que_no_cumple_impide_A():
+    score, note = cap_score("A", ["3 años de experiencia"], [], _SUMMARY)
+    assert score == "B" and "no cumplís" in note
+    # los "A confirmar" no cuentan como que no cumple
+    assert cap_score("A", ["A confirmar: inglés"], [], _SUMMARY) == ("A", "")
+
+
+def test_sin_resumen_del_aviso_como_mucho_B():
+    assert cap_score("A", [], [], "")[0] == "B"
+    assert cap_score("B", [], [], "") == ("B", "")
+
+
+def test_experiencia_en_vaca_muerta_no_es_del_perfil():
+    assert _pc.zone_experience_claims("Tiene experiencia en Vaca Muerta como enganchador") == ["Vaca Muerta"]
+    assert _pc.zone_experience_claims("Experiencia previa en yacimientos de Añelo") == ["Añelo"]
+    # lo que FALTA o lo que pide el aviso no cuenta
+    assert _pc.zone_experience_claims("Le falta experiencia en Vaca Muerta") == []
+    assert _pc.zone_experience_claims("El aviso pide experiencia en Vaca Muerta") == []
+    # la oferta es en Vaca Muerta, pero no se dice que él trabajó ahí
+    assert _pc.zone_experience_claims("Buena oferta en Vaca Muerta; tiene experiencia en pulling") == []
+    meets, confirm = _vm([{"requisito": "Experiencia en Vaca Muerta",
+                           "dato_del_perfil": "Maniobras en torre y boca de pozo"}])
+    assert meets == [] and "Comodoro Rivadavia" in confirm[0]
+    assert "Comodoro Rivadavia" in _vr("Encaja: tiene experiencia en Vaca Muerta en pulling.")
+    assert _vr("Encaja por su experiencia en pulling.") == "Encaja por su experiencia en pulling."

@@ -248,3 +248,137 @@ def test_palabras_clave_nuevas():
     assert "enganchador" in ga.keyword_hits("Enganchador de perforación")
     assert ga.keyword_hits("Técnico de Laboratorio") == ["técnico"]
     assert ga.keyword_hits("Operarias de limpieza") == []
+
+
+# ── Formatos de dic. 2026 (HTML sintético con la estructura de cada portal) ──
+
+INDEED_JOBALERT = """
+<a href="https://ar.indeed.com/?co=AR&from=ja"><img alt="Logo"/></a>
+<a class="standard-text-link" href="https://cts.indeed.com/v3/AAA">Buscar empleos</a>
+<h2>7 empleos de mantenimiento en Neuquén, Neuquén</h2>
+<h2><a class="strong-text-link" href="https://ar.indeed.com/rc/clk/dl?jk=5d9473e4d8a4369e&from=ja&qd=XX&tk=1&bb=YY">SUPERVISOR PRODUCCION</a></h2>
+<p>Empresa Uno</p><p>Añelo, Neuquén</p><p>Recién publicado</p>
+<h2><a class="strong-text-link" href="https://ar.indeed.com/rc/clk/dl?jk=1a23a220b2a77177&from=ja&qd=ZZ">Operador de Planta</a></h2>
+<p>Empresa Dos</p><p>Neuquén, Neuquén</p><p>$ 900.000 por mes</p><p>hace 4 días</p>
+<h2><a class="strong-text-link" href="https://ar.indeed.com/rc/clk/dl?jk=40d300aeff93f723&from=ja">Vendedor</a></h2>
+<p>Córdoba, Córdoba</p><p>hace 2 días</p>
+<a class="primary-button" href="https://ar.indeed.com/jobs?q=mantenimiento&l=Neuqu%C3%A9n">Ver todos los empleos</a>
+<a href="https://subscriptions.indeed.com/alerts/cancel?token=T">Cancelar suscripción</a>
+"""
+
+
+def test_indeed_alerta_con_varios_avisos_y_link_fijo():
+    offers = ga.parse_indeed_jobalert(INDEED_JOBALERT, "SUPERVISOR PRODUCCION en Empresa Uno. 1 empleo petróleo en Añelo, Neuquén")
+    assert [o["title"] for o in offers] == ["SUPERVISOR PRODUCCION", "Operador de Planta", "Vendedor"]
+    first = offers[0]
+    assert first["company"] == "Empresa Uno"
+    assert first["location"] == "Añelo, Neuquén"
+    assert first["posted_text"] == "Recién publicado"
+    # El link de rastreo (cambia en cada mail) se reemplaza por el fijo del aviso
+    assert first["url"] == "https://ar.indeed.com/viewjob?jk=5d9473e4d8a4369e"
+    assert offers[1]["location"] == "Neuquén, Neuquén" and offers[1]["posted_text"] == "hace 4 días"
+    # Sin empresa: el lugar no se toma como empresa
+    assert offers[2]["company"] == "Confidencial" and offers[2]["location"] == "Córdoba, Córdoba"
+
+
+def test_indeed_cada_remitente_con_su_lector():
+    portal = ga.identify_portal("Indeed <donotreply@jobalert.indeed.com>", "Algo en YPF. 1 empleo")
+    assert portal.id == "indeed"
+    assert portal.parser_for("Indeed <donotreply@jobalert.indeed.com>") is ga.parse_indeed_jobalert
+    assert portal.parser_for("donotreply@match.indeed.com") is ga.parse_indeed
+
+
+SLB_EIGHTFOLD = """
+<div>SLB</div><a href="https://slb.eightfold.ai/vsimp?d=X&n=https%3A%2F%2Fslb.eightfold.ai%2Fcandidate%2Flogin">Sign in</a>
+<b> 2 new jobs for your job alert </b>
+<a href="https://slb.eightfold.ai/careers/563499734668955?utm_source=saved_search&domain=slb.com&query_id=Q">Ingeniería de Campo Coiled Tubing</a>
+<table><tr><td><div>Neuquen, Argentina</div></td></tr></table>
+<span>Operations</span><span>Microsoft Excel</span>
+<a href="https://slb.eightfold.ai/careers/563499734670565?utm_source=saved_search&domain=slb.com">Supervisión de campo Coiled Tubing</a>
+<div>Neuquen, Argentina</div>
+<a href="https://slb.eightfold.ai/careers?utm_source=saved_search">View Relevant Jobs For You</a>
+<a href="https://slb.eightfold.ai/vsimp?d=Y&n=https%3A%2F%2Fslb.eightfold.ai%2Funsubscribe">Unsubscribe</a>
+"""
+
+
+def test_slb_formato_eightfold():
+    offers = ga.parse_slb_any(SLB_EIGHTFOLD)
+    assert [o["title"] for o in offers] == ["Ingeniería de Campo Coiled Tubing", "Supervisión de campo Coiled Tubing"]
+    assert offers[0]["company"] == "SLB"
+    assert offers[0]["location"] == "Neuquen, Argentina"
+    assert offers[0]["url"] == "https://slb.eightfold.ai/careers/563499734668955"
+
+
+def test_slb_remitente_nuevo_y_codigos_afuera():
+    assert ga.identify_portal("SLB Careers <noreply@eightfold.ai>", "2 new job(s) for: Jobs in Neuquen").id == "slb"
+    assert ga.identify_portal("confirm@eightfold.ai", "Your verification code") is None
+    # El formato viejo sigue funcionando con el mismo lector
+    assert ga.parse_slb_any(SLB) == ga.parse_slb(SLB)
+
+
+JOBS2WEB_PAE = """
+Su alerta de puesto coincide con los siguientes puestos en <a class="agentsitelink" href="https://jobs.example-energy.com/?from=email">jobs.example-energy.com</a>.
+<b>Puestos </b><br/>
+<span class="agentjoblink_bullet"></span> <a class="agentjoblink" href="https://jobs.example-energy.com/job/Neuquen-Ingeniero/1451354733/?from=email&amp;refid=1&amp;eid=AAA&amp;locale=es_ES">Ingeniero/a de Completion &amp; Workover - Neuqu&eacute;n - [Neuquen], AR</a><br/>
+<span class="agentjoblink_bullet"></span> <a class="agentjoblink" href="https://jobs.example-energy.com/job/X/222/?eid=BBB">SSR REAL TIME DRILLING OPS ENGINEER - Argentina</a><br/>
+<a class="agentmodifylink" href="https://career5.successfactors.eu/careers?x=1">Gestionar sus alertas de puestos</a>
+<a class="agentunsubscribelink" href="https://jobs.example-energy.com/unsubscribe/?x=1">Cancelar suscripción </a>
+"""
+
+
+def test_jobs2web_pae_y_pluspetrol():
+    offers = ga._jobs2web_parser("Pan American Energy")(JOBS2WEB_PAE)
+    assert len(offers) == 2
+    assert offers[0]["title"] == "Ingeniero/a de Completion & Workover"
+    assert offers[0]["location"] == "Neuquén"
+    assert offers[0]["company"] == "Pan American Energy"
+    # Sin eid/refid (cambian en cada mail): la alerta diaria y la semanal son la misma oferta
+    assert offers[0]["url"] == "https://jobs.example-energy.com/job/Neuquen-Ingeniero/1451354733/"
+    assert offers[1]["title"] == "SSR REAL TIME DRILLING OPS ENGINEER"
+    assert offers[1]["location"] == ""  # solo dice "Argentina": lugar sin dato
+    assert ga.in_zone(offers[1]["location"], offers[1]["title"]) is not False  # no se descarta por zona
+
+
+def test_jobs2web_remitentes():
+    assert ga.identify_portal("panenergyp-jobnotification@noreply12.jobs2web.com", "Nuevos puestos").id == "pae"
+    assert ga.identify_portal("pluspetr02-jobnotification@noreply62.jobs2web.com", "Nuevos puestos").id == "pluspetrol"
+
+
+WEATHERFORD = """
+<td>Hello Gabriel,<br><br>We have new jobs that might interest you. Have a look.<br><br>
+<a style="color: black;" href="https://fa-exmi-saasfaprod1.fa.ocs.oraclecloud.com:443/hcmRestApi/recruiting/hcmRecCmtTracking?uid=AAA">Field Operador 2 - Tubular Running Services</a><br>
+<a style="color: black;" href="https://fa-exmi-saasfaprod1.fa.ocs.oraclecloud.com:443/hcmRestApi/recruiting/hcmRecCmtTracking?uid=BBB">R&amp;M Technician</a><br>
+You can also view all the jobs available at our company.<br><br>
+<a href="https://fa-exmi-saasfaprod1.fa.ocs.oraclecloud.com:443/hcmRestApi/recruiting/hcmRecCmtTracking?uid=CCC">See all opportunities</a>
+If you don't want to receive these job notifications, click <a href="https://fa-exmi-saasfaprod1.fa.ocs.oraclecloud.com:443/x?uid=DDD">unsubscribe</a>.</td>
+"""
+
+
+def test_weatherford_solo_alertas():
+    offers = ga.parse_weatherford(WEATHERFORD)
+    assert [o["title"] for o in offers] == ["Field Operador 2 - Tubular Running Services", "R&M Technician"]
+    assert offers[0]["company"] == "Weatherford"
+    sender = "Weatherford Careers <weatherford.careers@weatherford.com>"
+    assert ga.identify_portal(sender, "New job opportunities at Weatherford").id == "weatherford"
+    # Mismo remitente: códigos, confirmaciones y rechazos NO son alertas
+    assert ga.identify_portal(sender, "Confirm your identity") is None
+    assert ga.identify_portal(sender, "Weatherford Application Status Update: FIELD OPERATOR II - 1") is None
+
+
+def test_busqueda_de_gmail_agrupa_cada_portal():
+    # Cada portal va entre paréntesis: el OR interno de SLB no se mezcla con las etiquetas
+    query = ga._portals_query()
+    for portal in ga.PORTALS:
+        assert portal.query.startswith("(") and portal.query.endswith(")")
+        assert portal.query in query
+
+
+def test_mails_ignorados_agrupados_por_remitente():
+    items = [
+        {"sender": "Bumeran <no_reply@bumeran.com>", "subject": "gabriel, este es tu resumen semanal"},
+        {"sender": "no_reply@bumeran.com", "subject": "Otro resumen"},
+        {"sender": "Alguien <x@empresa.com>", "subject": "Hola"},
+    ]
+    result = ga.summarize_ignored(items)
+    assert result[0] == {"sender": "no_reply@bumeran.com", "subject": "gabriel, este es tu resumen semanal", "count": 2}
+    assert result[1]["sender"] == "x@empresa.com"

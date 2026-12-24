@@ -73,7 +73,10 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
   }, [contacts, viewMode, todayStr]);
 
   // Números del backend (calcular_metricas): los mismos que Estadísticas y el menú.
-  const metricsData = useMetrics().data;
+  const metricsQuery = useMetrics();
+  const metricsData = metricsQuery.data;
+  // Mientras llega la primera respuesta hay datos provisorios en 0: no mostrarlos como reales.
+  const metricsLoading = metricsQuery.isPlaceholderData;
   const stats = useMemo(() => {
     const m = metricsData?.[viewMode] || {};
     return {
@@ -236,6 +239,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         <KpiCard
           icon={<IconSend />}
           label="Enviados"
+          loading={metricsLoading}
           value={stats.total}
           sub={stats.failed > 0
             ? `${stats.failed} no ${stats.failed === 1 ? 'salió' : 'salieron'} (error)`
@@ -247,6 +251,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         <KpiCard
           icon={<IconCheck />}
           label="Entregados"
+          loading={metricsLoading}
           value={stats.delivered}
           sub={stats.deliveryRate !== null ? `${stats.deliveryRate}% del total` : '—'}
           subColor={stats.deliveryRate >= 80 ? 'green' : stats.deliveryRate >= 60 ? 'amber' : 'red'}
@@ -256,8 +261,9 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         <KpiCard
           icon={<IconX />}
           label="Rebotes"
+          loading={metricsLoading}
           value={stats.bounced}
-          sub={stats.bounceRate !== null ? `${stats.bounceRate}% del total` : '—'}
+          sub={stats.bounceRate !== null ? `mails rebotados · ${stats.bounceRate}% de los enviados` : 'mails rebotados'}
           subColor={stats.bounceRate > 15 ? 'red' : stats.bounceRate > 5 ? 'amber' : 'green'}
           iconBg="var(--red-bg)"
           iconColor="var(--red-text)"
@@ -266,6 +272,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         <KpiCard
           icon={<IconReply />}
           label="Respuestas"
+          loading={metricsLoading}
           value={stats.replied}
           sub={[
             stats.replyRate !== null ? `${stats.replyRate}% de los contactados` : null,
@@ -279,8 +286,9 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         <KpiCard
           icon={<IconClock />}
           label="En cola"
+          loading={metricsLoading}
           value={stats.pending}
-          sub="pendientes de envío"
+          sub="mails programados para salir"
           subColor={stats.pending > 0 ? 'amber' : 'neutral'}
           iconBg="var(--amber-bg)"
           iconColor="var(--amber-text)"
@@ -288,14 +296,14 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
       </div>
 
       {/* ── Barra de composición ── */}
-      {stats.total > 0 && <DeliveryBar stats={stats} />}
+      {!metricsLoading && stats.total > 0 && <DeliveryBar stats={stats} />}
 
       {/* ── Tres columnas de detalle ── */}
       <div className="hoy-detail-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 14 }}>
 
         {/* Columna 1 — Rebotes */}
         <DetailPanel
-          title="Rebotes detectados"
+          title="Casillas que rebotaron"
           count={stats.bouncedContacts}
           emptyMsg="Sin rebotes detectados. Presioná Sincronizar Gmail en Configuración para verificar."
           countColor="var(--red-text)"
@@ -612,7 +620,8 @@ function DerivationTasks({ contacts, onRefresh }) {
   );
 }
 
-function KpiCard({ icon, label, value, sub, subColor = 'neutral', iconBg, iconColor, highlight = false }) {
+function KpiCard({ icon, label, value, sub, subColor = 'neutral', iconBg, iconColor, highlight = false, loading = false }) {
+  if (loading) { value = '…'; sub = 'Cargando…'; subColor = 'neutral'; highlight = false; }
   const subColors = { green: 'var(--green-text)', red: 'var(--red-text)', amber: 'var(--amber-text)', neutral: 'var(--text-secondary)' };
   return (
     <article style={{

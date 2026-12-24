@@ -9,7 +9,10 @@ Qué revisa (sin IA, modules/profile_claims):
   - "cumple" (✅): saca "vigente"/"al día"… de los cursos; si nombra una
     certificación que no está en el perfil (ej. "permisos ATS") pasa a
     "A confirmar". (Las viejas no traen cita del perfil: eso no se puede revisar.)
-  - motivo (📌): saca "vigente"… y avisa si nombra algo fuera del perfil.
+  - motivo (📌): saca "vigente"… y avisa si nombra algo fuera del perfil o
+    dice que tiene experiencia en Vaca Muerta (la suya es en Comodoro).
+  - nota: el mismo tope que las nuevas (job_search.cap_score): con requisitos
+    que no cumple no hay A; sin resumen del aviso, como mucho B.
   - link de Bumeran / ZonaJobs / Jooble sin confirmar: se saca (queda en url_previous).
 Solo ofertas con datos de internet ('internet' / 'both') que no estén descartadas.
 """
@@ -28,10 +31,10 @@ load_dotenv(ROOT / "backend" / ".env")
 import psycopg  # noqa: E402
 
 from modules import offer_links, profile_claims  # noqa: E402
-from modules.job_search import CONFIRM_PREFIX, url_key, verify_reason  # noqa: E402
+from modules.job_search import CONFIRM_PREFIX, cap_score, url_key, verify_reason  # noqa: E402
 
 SQL = """
-    SELECT id, status, title, company, meets, gaps, reason, url, link_status
+    SELECT id, status, title, company, meets, gaps, reason, url, link_status, score, aviso_summary
     FROM job_offers
     WHERE origin IN ('internet', 'both') AND status IN ('result', 'saved', 'archived')
     ORDER BY id
@@ -61,6 +64,11 @@ def _recheck(o: dict) -> dict:
     if gaps != gaps_in:
         changes["gaps"] = "\n".join(gaps)
     reason = verify_reason(o["reason"]) if o["reason"] else o["reason"]
+    if o.get("score") in {"A", "B"}:
+        score, note = cap_score(o["score"], gaps, [], o.get("aviso_summary") or "")
+        if note:
+            changes["score"] = score
+            reason = f"{reason} (⚖ {note})" if reason else f"⚖ {note}"
     if reason != o["reason"]:
         changes["reason"] = reason
     if (o["url"] and o["link_status"] != offer_links.CONFIRMADO
@@ -82,7 +90,7 @@ def dry_run() -> Path:
     for o in rows:
         changes = _recheck(o)
         if changes:
-            plan.append({"id": o["id"], "old": {k: o[k] for k in ("meets", "gaps", "reason", "url")},
+            plan.append({"id": o["id"], "old": {k: o[k] for k in ("meets", "gaps", "reason", "url", "score")},
                          "set": changes, "title": o["title"], "company": o["company"]})
 
     out = ROOT / "respaldos"
@@ -100,6 +108,8 @@ def dry_run() -> Path:
             print(f"   ❓ nuevo: {new}")
         if "reason" in s:
             print(f"   📌 antes: {old['reason']}\n   📌 ahora: {s['reason']}")
+        if "score" in s:
+            print(f"   ⚖ nota: {old['score']} → {s['score']}")
         if "url" in s:
             print(f"   🔗 se saca el link (queda guardado): {old['url']}")
     print(f"\n{len(plan)} ofertas con cambios. Plan guardado (no se modificó nada): {path}")
@@ -121,7 +131,9 @@ def apply(plan_path: str) -> None:
                       AND gaps IS NOT DISTINCT FROM %(old_gaps)s
                       AND reason IS NOT DISTINCT FROM %(old_reason)s
                       AND url IS NOT DISTINCT FROM %(old_url)s
+                      AND score IS NOT DISTINCT FROM %(old_score)s
                 """, {**p["set"], "id": p["id"], "now": now,
+                      "old_score": None,  # planes viejos sin nota
                       **{f"old_{k}": v for k, v in p["old"].items()}})
                 done += res.rowcount
                 skipped += 1 - res.rowcount

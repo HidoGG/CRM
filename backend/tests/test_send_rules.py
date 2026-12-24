@@ -201,3 +201,28 @@ def test_estimacion_de_horarios_respeta_ritmo_ventana_y_tope(monkeypatch):
     more = estimate_send_times(pending + [{"id": 6, "scheduled_at": now}], rules,
                                sent_today=1, last_sent=now - timedelta(minutes=5), now=now)
     assert more[6].astimezone(ART_TZ).day == 3
+
+
+# ── Empresa excluida y dominio sin correo (dic. 2026) ──────────────────────
+
+def test_empresa_excluida_nunca_sale():
+    v = evaluate_send(OK_CONTACT, JOB, {**NO_STATS, "company_excluded": True}, R, NOW)
+    assert not v.ok and v.reason == "empresa_excluida" and v.retry_after is None
+
+
+def test_dominio_sin_correo_frena_aunque_ya_haya_recibido_mails():
+    # Caso DLS / Petrex: la casilla había recibido un mail y se la reactivó a
+    # mano, pero el dominio ya no existe → no sale.
+    stats = {**NO_STATS, "sends": 1, "last_sent_at": NOW - timedelta(days=40),
+             "domain_accepts_mail": False}
+    v = evaluate_send(OK_CONTACT, JOB, stats, R, NOW)
+    assert not v.ok and v.reason == "dominio_sin_correo"
+
+
+def test_dominio_que_no_se_pudo_verificar_no_frena():
+    assert evaluate_send(OK_CONTACT, JOB, {**NO_STATS, "domain_accepts_mail": None}, R, NOW).ok
+
+
+def test_dominio_publico_no_se_revisa():
+    gmail = {**OK_CONTACT, "email": "alguien@gmail.com"}
+    assert evaluate_send(gmail, JOB, {**NO_STATS, "domain_accepts_mail": False}, R, NOW).ok

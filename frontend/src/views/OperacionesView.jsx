@@ -23,6 +23,7 @@ export function OperacionesView({
   editingFollowUp,
   onFollowUpChange,
   onSaveFollowUp,
+  savingFollowUp,
   selectedContactId,
   onSelectContact,
   selectedContact,
@@ -64,7 +65,7 @@ export function OperacionesView({
             Pipeline
           </span>
           <span style={{ color: 'var(--text-secondary)', fontSize: '0.82rem', fontWeight: 500 }}>
-            {total} contactos
+            {total} contactos · por estado
           </span>
         </div>
 
@@ -78,6 +79,7 @@ export function OperacionesView({
             key={status}
             className={`status-badge status-${status}`}
             style={{ gap: 7, cursor: 'default' }}
+            title={`Contactos con estado «${STATUS_LABEL[status]}». Puede no coincidir con el número de la pestaña de la bandeja: esa cuenta solo los que tienen esa tarea pendiente.`}
           >
             {STATUS_LABEL[status]}
             <strong style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 700 }}>{count}</strong>
@@ -101,6 +103,7 @@ export function OperacionesView({
         editingFollowUp={editingFollowUp}
         onFollowUpChange={onFollowUpChange}
         onSaveFollowUp={onSaveFollowUp}
+        savingFollowUp={savingFollowUp}
         cycleStartedAt={cycleStartedAt}
         selectedContactId={selectedContactId}
         onSelectContact={onSelectContact}
