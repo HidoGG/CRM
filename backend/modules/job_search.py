@@ -105,7 +105,8 @@ C = encaje parcial, vale intentar con ajuste fuerte
 D = gaps importantes
 F = no aplica
 
-Sé honesto: no infles la nota. Experiencia real de Gabriel en pozo: ~1 año y 3 meses (DLS).
+Sé honesto: no infles la nota. Experiencia real de Gabriel en pozo: ~1 año y 3 meses (DLS),
+en Comodoro Rivadavia: NUNCA digas que tiene experiencia en Vaca Muerta, Añelo o la Cuenca Neuquina.
 No digas que cumple algo que no está en su perfil.
 
 ━━━ "CUMPLE" SOLO CON DATOS DEL PERFIL ━━━
@@ -115,7 +116,9 @@ del perfil que lo respalda. Un sistema automático verifica esa copia: si no est
 el punto se descarta. Nunca uses como respaldo el texto del aviso ni lo que "suele" tener un
 técnico. Si el aviso pide algo que el perfil NO menciona (ni a favor ni en contra), va en
 "a_confirmar", no en "cumple" ni en "no_cumple". "no_cumple" es para lo que el perfil
-claramente no tiene (ej. años de experiencia que no alcanza, título de ingeniero).
+claramente no tiene (ej. años de experiencia que no alcanza, título de ingeniero). Si además el
+aviso dice que ese requisito es "excluyente" (u "obligatorio", "indispensable"), ponelo en
+"excluyentes_no_cumple" (y no lo repitas en "no_cumple").
 Los cursos de Gabriel son APROBADOS y no vencen: nunca digas "vigente", "al día", "renovado" ni
 "actualizado" de un curso o certificación (ni en "cumple" ni en "razon"). Lo único "vigente" es
 la licencia B1. Si el aviso pide un curso "vigente", poné el curso en "a_confirmar". Nunca digas que su categoría o puesto fue
@@ -136,6 +139,7 @@ Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofert
     "score": "A" | "B" | "C" | "D" | "F",
     "cumple": [{"requisito": "requisito del aviso", "dato_del_perfil": "copia textual del perfil"}],
     "no_cumple": ["requisito clave que NO cumple", "..."],
+    "excluyentes_no_cumple": ["requisito que el aviso marca como EXCLUYENTE / obligatorio y el perfil no tiene", "..."],
     "a_confirmar": ["requisito del aviso que el perfil no menciona", "..."],
     "razon": "1 línea",
     "cv_id": el número de id de uno de los CVS DISPONIBLES (los recibís al final del mensaje), o null,
@@ -308,6 +312,10 @@ def verify_meets(raw) -> tuple[list[str], list[str]]:
         req = profile_claims.strip_validity(req)
         if not req:
             continue
+        zones = profile_claims.zone_experience_claims(req) or profile_claims.zone_experience_claims(quote)
+        if zones:  # "experiencia en Vaca Muerta": la de Gabriel es en Comodoro
+            to_confirm.append(f"{req} ({profile_claims.zone_note(zones)})")
+            continue
         backed = profile_claims.is_backed(quote) and not profile_claims.unbacked_terms(req)
         (meets if backed else to_confirm).append(req)
     return meets, to_confirm
@@ -320,7 +328,35 @@ def verify_reason(reason: str | None) -> str:
     missing = profile_claims.unbacked_terms(text_, skip_lacks=True)
     if missing:
         text_ += f" (⚠ menciona {', '.join(missing)}, que no está en tu perfil: a confirmar)"
+    zones = profile_claims.zone_experience_claims(text_)
+    if zones and "⚠ " + profile_claims.zone_note(zones) not in text_:
+        text_ += f" (⚠ {profile_claims.zone_note(zones)})"
     return text_
+
+
+EXCLUDING_PREFIX = "Excluyente: "
+
+
+def cap_score(score: str, gaps: list[str], excluding: list[str], aviso_summary: str) -> tuple[str, str]:
+    """Tope a la nota de la IA, SIN IA (la IA tiende a inflar):
+
+    - un requisito EXCLUYENTE que no cumple → como mucho C;
+    - algún requisito que no cumple → no puede ser A (A = "encaja casi exacto");
+    - sin resumen de lo que pide el aviso (no se pudo leer) → como mucho B.
+
+    Devuelve (nota, motivo del ajuste o '')."""
+    order = "ABCDF"
+    cap, why = "A", ""
+    if not aviso_summary or len(aviso_summary.strip()) < 40:
+        cap, why = "B", "no se pudo leer bien qué pide el aviso"
+    real_gaps = [g for g in gaps if not g.startswith(CONFIRM_PREFIX)]
+    if real_gaps and order.index(cap) < order.index("B"):
+        cap, why = "B", "hay requisitos que no cumplís"
+    if excluding:
+        cap, why = "C", "no cumplís un requisito excluyente"
+    if order.index(score) < order.index(cap):
+        return cap, f"nota ajustada de {score} a {cap}: {why}"
+    return score, ""
 
 
 def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] | None = None,
@@ -344,8 +380,15 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
     cv_id, cv_name = _pick_cv(item, cvs or [])
     meets, to_confirm = verify_meets(item.get("cumple"))
     to_confirm += [str(x).strip() for x in (item.get("a_confirmar") or []) if str(x).strip()]
-    gaps = [str(x).strip() for x in (item.get("no_cumple") or []) if str(x).strip()]
+    excluding = [str(x).strip() for x in (item.get("excluyentes_no_cumple") or []) if str(x).strip()]
+    gaps = [f"{EXCLUDING_PREFIX}{x}" for x in dict.fromkeys(excluding)]
+    gaps += [str(x).strip() for x in (item.get("no_cumple") or []) if str(x).strip()]
     gaps += [f"{CONFIRM_PREFIX}{x}" for x in dict.fromkeys(to_confirm)]
+    aviso_summary = str(item.get("resumen_aviso") or "").strip()
+    score, cap_note = cap_score(score, gaps, excluding, aviso_summary)
+    reason = verify_reason(str(item.get("razon") or "").strip())
+    if cap_note:
+        reason = f"{reason} (⚖ {cap_note})" if reason else f"⚖ {cap_note}"
     return {
         "title": title[:300],
         "company": (str(item.get("empresa") or "").strip() or "Confidencial")[:200],
@@ -358,10 +401,10 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
         "score": score,
         "meets": _as_lines(meets)[:2000],
         "gaps": _as_lines(gaps)[:2000],
-        "reason": verify_reason(str(item.get("razon") or "").strip())[:500],
+        "reason": reason[:500],
         "cv_recommended": cv_name,
         "cv_file_id": cv_id,
-        "aviso_summary": str(item.get("resumen_aviso") or "").strip()[:3000],
+        "aviso_summary": aviso_summary[:3000],
         "url_verified": bool(key and _is_specific_page(url) and unquote(key) in verified_keys),
     }
 

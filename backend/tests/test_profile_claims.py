@@ -66,6 +66,7 @@ def test_clean_offer_aplica_todo():
         "cumple": [{"requisito": "Cursos técnicos vigentes", "dato_del_perfil": "Trabajo en Altura"},
                    {"requisito": "Permisos ATS", "dato_del_perfil": "análisis de riesgo"}],
         "razon": "Cursos vigentes.",
+        "resumen_aviso": "Enganchadores para equipo de pulling en Añelo, régimen 14x14, cursos técnicos.",
     }, verified_keys=set())
     assert offer["meets"] == "Cursos técnicos"
     assert offer["gaps"] == f"{CONFIRM_PREFIX}Permisos ATS"
@@ -77,3 +78,15 @@ def test_motivo_que_dice_que_le_falta_no_se_marca():
     r = "Posee sólida base técnica, aunque con menor experiencia en perforación específica y soldadura."
     assert verify_reason(r) == r
     assert verify_reason("El aviso pide IWCF, que no figura en tu perfil.").endswith("perfil.")
+
+
+def test_clean_offer_excluyente_y_tope():
+    offer = _clean_offer({
+        "puesto": "Supervisor de pulling", "score": "A",
+        "excluyentes_no_cumple": ["3 años como supervisor"],
+        "razon": "Buen encaje.",
+        "resumen_aviso": "Supervisor de pulling en Rincón de los Sauces. Excluyente: 3 años como supervisor.",
+    }, verified_keys=set())
+    assert offer["score"] == "C"
+    assert offer["gaps"].startswith("Excluyente: 3 años como supervisor")
+    assert "nota ajustada de A a C" in offer["reason"]
