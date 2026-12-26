@@ -443,6 +443,10 @@ export function Worktray({
                               <span style={{ display: 'inline-flex', borderRadius: 6, padding: '2px 7px', fontSize: '0.76rem', fontWeight: 700, background: 'var(--amber-bg)', color: 'var(--amber-text)', fontFamily: "'Barlow Condensed', sans-serif", whiteSpace: 'nowrap' }}>
                                 {AUTOREPLY_REASON_LABEL[contact.autoreply_reason] || 'Auto-respuesta'}
                               </span>
+                            ) : String(contact.next_action || '').toLowerCase() === 'revisar_manual' ? (
+                              <span title="Quedó para revisar a mano (por ejemplo, se canceló su envío). No tiene mails programados." style={{ display: 'inline-flex', borderRadius: 6, padding: '2px 7px', fontSize: '0.76rem', fontWeight: 700, background: 'var(--gray-bg)', color: 'var(--gray-text)', fontFamily: "'Barlow Condensed', sans-serif", whiteSpace: 'nowrap' }}>
+                                Revisar manual
+                              </span>
                             ) : (
                               <span style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>—</span>
                             )}

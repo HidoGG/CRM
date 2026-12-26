@@ -4,8 +4,21 @@ export const worktrayActions = ['enviar', 'revisar', 'portal', 'descartar'];
 
 // Filtros por tab
 const ENVIAR_FILTERS = ['hoy', 'en_cola', 'enviados'];
-const REVISAR_FILTERS = ['todos', 'rebote_permanente', 'rebote_temporario', 'auto_respuesta'];
+const REVISAR_FILTERS = ['todos', 'rebote_permanente', 'rebote_temporario', 'auto_respuesta', 'revisar_manual'];
 const NO_FILTERS = ['todos'];
+
+/**
+ * En qué pestaña de Operaciones va un contacto. «Revisar manual» (lo deja,
+ * por ejemplo, Cancelar un envío) se ve en Revisar, salvo los que están en
+ * Sacar (ej. H&P). Solo cambia dónde se muestra: no programa ningún mail.
+ */
+export function worktrayActionOf(contact) {
+  const action = String(contact?.next_action || '').toLowerCase();
+  if (action === 'revisar_manual') {
+    return String(contact?.status || '').toLowerCase() === 'sacar' ? null : 'revisar';
+  }
+  return action;
+}
 
 export function getTabFilters(action) {
   if (action === 'enviar') return ENVIAR_FILTERS;
@@ -26,6 +39,7 @@ const TAB_FILTER_LABELS = {
   rebote_permanente: 'Rebote permanente',
   rebote_temporario: 'Rebote temporario',
   auto_respuesta:    'Auto-respuesta',
+  revisar_manual:    'Revisar manual',
 };
 
 export function prettifyTabFilter(filter) {
@@ -73,6 +87,7 @@ export function matchesTabFilter(contact, action, filter, { cycleStartedAt } = {
     if (filter === 'rebote_permanente') return hasBounce && !isTemp;
     if (filter === 'rebote_temporario') return hasBounce && isTemp;
     if (filter === 'auto_respuesta') return Boolean(contact.autoreply_reason) && !hasBounce;
+    if (filter === 'revisar_manual') return String(contact.next_action || '').toLowerCase() === 'revisar_manual';
     return true;
   }
   return true;
