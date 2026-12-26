@@ -26,7 +26,7 @@ import {
   useSummary,
   useCycleInfo,
 } from './lib/queries';
-import { defaultTabFilter, getTabFilters, matchesTabFilter, prettifyAction, worktrayActions } from './lib/utils';
+import { defaultTabFilter, getTabFilters, matchesTabFilter, prettifyAction, worktrayActionOf, worktrayActions } from './lib/utils';
 
 const defaultForm = {
   email: '',
@@ -249,16 +249,14 @@ function AuthenticatedApp({ theme, toggleTheme }) {
   const worktrayCounts = useMemo(
     () =>
       worktrayActions.reduce((accumulator, action) => {
-        accumulator[action] = contacts.filter(
-          (contact) => String(contact.next_action || '').toLowerCase() === action,
-        ).length;
+        accumulator[action] = contacts.filter((contact) => worktrayActionOf(contact) === action).length;
         return accumulator;
       }, {}),
     [contacts],
   );
 
   const actionScopedContacts = useMemo(
-    () => contacts.filter((contact) => String(contact.next_action || '').toLowerCase() === activeActionFilter),
+    () => contacts.filter((contact) => worktrayActionOf(contact) === activeActionFilter),
     [activeActionFilter, contacts],
   );
 
@@ -546,7 +544,7 @@ function AuthenticatedApp({ theme, toggleTheme }) {
   }
 
   function openInWorktray(contact) {
-    const nextAction = String(contact.next_action || '').toLowerCase();
+    const nextAction = worktrayActionOf(contact);
     if (!worktrayActions.includes(nextAction)) return;
     setActiveActionFilter(nextAction);
     setActiveTimingFilter(defaultTabFilter(nextAction));
