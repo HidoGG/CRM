@@ -159,6 +159,10 @@ def evaluate_send(contact: dict, job: dict, stats: dict, rules: SendRules,
     return Verdict(True)
 
 
+# Rebotes que no llegaron a ninguna persona: no cuentan para COMPANY_MAX_SENDS.
+NOT_DELIVERED_BOUNCES = frozenset({"usuario_inexistente", "direccion_invalida", "dominio_invalido"})
+
+
 def company_quota_frees_at(stats: dict, now: datetime) -> datetime:
     """Cuándo vuelve a haber cupo para la empresa (menos de COMPANY_MAX_SENDS
     mails en la ventana). Con 4 mails y máximo 2 tienen que vencer 3: el
@@ -285,9 +289,13 @@ def contact_stats(session, contact_id: int, email: str | None,
             SELECT COUNT(*), MIN(ej.sent_at), array_agg(ej.sent_at ORDER BY ej.sent_at)
             FROM email_jobs ej JOIN contacts c ON c.id = ej.contact_id
             WHERE ej.status IN ('sent', 'bounced') AND ej.sent_at IS NOT NULL
+              -- Un rebote de casilla/dominio inexistente no llegó a nadie: no
+              -- cuenta para el máximo por empresa. "Rechazado por política",
+              -- temporal y casilla llena SÍ cuentan (el servidor lo vio).
+              AND NOT (ej.status = 'bounced' AND COALESCE(c.bounce_reason, '') = ANY(:hard))
               AND ej.sent_at > now() - make_interval(days => :days)
               AND {company_key_sql('c.email')} = :key
-        """), {"days": COMPANY_WINDOW_DAYS, "key": key}).fetchone()
+        """), {"days": COMPANY_WINDOW_DAYS, "key": key, "hard": list(NOT_DELIVERED_BOUNCES)}).fetchone()
         company_sends_window, company_window_oldest = int(win[0] or 0), win[1]
         company_window_times = [t for t in (win[2] or []) if t is not None]
     return {"sends": int(row[0] or 0), "last_sent_at": row[1],
