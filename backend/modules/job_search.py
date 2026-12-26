@@ -886,6 +886,8 @@ def _with_gmail_info(offer: dict) -> dict:
     from modules import gmail_alerts
 
     offer["gmail_label_short"] = gmail_alerts.short_label(offer.get("gmail_label")) or None
+    # Para el filtro por empresa: "SLB" = "Schlumberger", "YPF S.A." = "YPF"…
+    offer["company_key"] = offer_text.company_key(offer.get("company")) or "confidencial"
     offer["keyword_hits"] = (
         gmail_alerts.keyword_hits(offer.get("title")) if not offer.get("ai_evaluated", True) else []
     )
@@ -969,14 +971,31 @@ def _reeval_prompt(offer: dict) -> str:
     )
 
 
-async def reevaluate_offer(offer_id: int) -> dict:
-    from google.genai import types
+PASTED_MAX_CHARS = 12000
 
+
+async def reevaluate_offer(offer_id: int, pasted_text: str | None = None) -> dict:
+    """pasted_text: el texto del aviso que pegó el usuario (cuando Google no lo
+    encuentra). Entonces no se busca: se evalúa ese texto con las mismas reglas."""
     offer = get_offer(offer_id)
     if not offer:
         raise ReevaluateError("No encontré la oferta.")
     if offer.get("origin") == "gmail":
         raise ReevaluateError("Esta oferta vino solo de una alerta de Gmail: por privacidad no se manda a la IA.")
+    pasted = (pasted_text or "").strip()
+    if pasted:
+        if len(pasted) < 80:
+            raise ReevaluateError("Pegá el texto completo del aviso (tareas y requisitos).")
+        results_text = (f"AVISO PEGADO POR EL USUARIO (empresa: {offer.get('company') or '?'}, "
+                        f"puesto: {offer['title']}):\n\n{pasted[:PASTED_MAX_CHARS]}")
+        return await _finish_reevaluation(offer, results_text, {}, set(), sources=[], pasted=True)
+    return await _search_and_reevaluate(offer)
+
+
+async def _search_and_reevaluate(offer: dict) -> dict:
+    from google.genai import types
+
+    offer_id = offer["id"]
     resp = None
     for attempt in range(2):
         try:
@@ -999,21 +1018,34 @@ async def reevaluate_offer(offer_id: int) -> dict:
     for short, real in redirects.items():
         results_text = results_text.replace(short, real)
     verified_keys = {k for k in (_url_key_loose(u) for u in redirects.values()) if k}
+    sources = [u for u in dict.fromkeys(redirects.values()) if u][:6]
+    return await _finish_reevaluation(offer, results_text, redirects, verified_keys, sources=sources)
+
+
+async def _finish_reevaluation(offer: dict, results_text: str, redirects: dict, verified_keys: set,
+                               sources: list[str], pasted: bool = False) -> dict:
+    offer_id = offer["id"]
     with Session(engine) as db:
         cvs = _cv_catalog(db)
     items = await _evaluate(results_text, cvs)
     cleaned = [c for c in (_clean_offer(i, verified_keys, redirects, cvs) for i in items) if c]
     target = dedupe_key(offer.get("company"), offer.get("title"))
     match = next((c for c in cleaned if dedupe_key(c["company"], c["title"]) == target), None)
-    if match is None and len(cleaned) == 1 and offer_text.company_key(cleaned[0]["company"]) == offer_text.company_key(offer.get("company")):
+    if match is None and len(cleaned) == 1 and (
+            pasted or offer_text.company_key(cleaned[0]["company"]) == offer_text.company_key(offer.get("company"))):
         match = cleaned[0]
     if match is None:
-        raise ReevaluateError("No encontré ese aviso en Google (puede que ya no esté publicado). No cambié nada.")
+        raise ReevaluateError(
+            "No encontré ese aviso en Google (puede que ya no esté publicado). No cambié nada. "
+            "Si lo tenés abierto, pegá el texto del aviso." if not pasted else
+            "No pude leer un aviso en el texto pegado. No cambié nada.")
     after = {k: match.get(k) for k in _REEVAL_FIELDS}
-    after["reason"] = (after.get("reason") or "") + " (🔄 vuelta a evaluar)"
+    after["reason"] = (after.get("reason") or "") + (" (🔄 vuelta a evaluar con el texto pegado)" if pasted
+                                                     else " (🔄 vuelta a evaluar)")
     after["reason"] = after["reason"].strip()
     _REEVAL_PROPOSALS[offer_id] = (time.monotonic(), after)
-    return {"offer_id": offer_id, "before": {k: offer.get(k) for k in _REEVAL_FIELDS}, "after": after}
+    return {"offer_id": offer_id, "before": {k: offer.get(k) for k in _REEVAL_FIELDS}, "after": after,
+            "sources": sources, "pasted": pasted}
 
 
 def apply_reevaluation(offer_id: int) -> dict | None:

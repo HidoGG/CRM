@@ -173,8 +173,13 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
     if (isProcessing(key)) return;
     startProcessing(key);
     try {
-      await apiFetch(`${API_BASE}/email-jobs/${jobId}`, { method: 'DELETE' });
+      const res = await apiFetch(`${API_BASE}/email-jobs/${jobId}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        window.alert(err.detail || 'No se pudo cancelar el envío.');
+      }
       await onRefresh?.('jobs');
+      await onRefresh?.('contacts');
     } catch (e) {
       console.error('[cancel-job]', e);
     } finally {
@@ -367,7 +372,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
                 loading={isProcessing(`job-${j.id}`)}
                 variant="neutral"
                 onClick={() => handleCancelJob(j.id)}
-                title="Elimina este email de la cola. El contacto no se modifica."
+                title="Cancela este email. El contacto pasa a «Revisar manual» y no se vuelve a programar solo (se reactiva con «Volver a cola»)."
               />
             </ContactRow>
           ))}

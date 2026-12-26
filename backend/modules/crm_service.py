@@ -974,7 +974,18 @@ def create_contact(payload: dict) -> dict:
             text(f"SELECT {_CONTACT_COLS} FROM contacts WHERE id = :id"),
             {"id": contact_id},
         ).fetchone()
-    return row_to_dict(row)
+        # Aviso (no bloquea ni une): ¿ya hay una casilla casi igual en la empresa?
+        from modules.email_validation import similar_mailboxes
+        same_domain = [r[0] for r in session.execute(
+            text("SELECT email FROM contacts WHERE id <> :id AND lower(email) LIKE :dom"),
+            {"id": contact_id, "dom": "%@" + email.rsplit("@", 1)[-1]},
+        ).fetchall()]
+    result = row_to_dict(row)
+    result["warnings"] = [
+        f"Ya tenés una casilla parecida en la misma empresa: {twin} (¿es la misma escrita de otra forma?)"
+        for twin in similar_mailboxes(email, same_domain)[:3]
+    ]
+    return result
 
 
 # Etiquetas en español para mostrar en el historial
@@ -2669,14 +2680,45 @@ def create_email_job(payload: dict) -> dict:
 
 
 def delete_email_job(job_id: int) -> dict:
+    """«Cancelar» un envío desde la web.
+
+    Antes BORRABA el job y el contacto seguía en 'enviar': a la hora,
+    backfill_missing_email_jobs le creaba otro (26/12: recepcioncvnqn@clear.com.ar
+    cancelado a las 10:51 y reprogramado a las 10:54). Ahora el job queda
+    'cancelled' (con registro) y, si era el próximo envío del contacto, el
+    contacto pasa a 'revisar_manual': no se vuelve a programar solo. Se
+    reactiva con «Volver a cola». Un job ya enviado no se toca (es historia y
+    cuenta en las métricas)."""
     with get_session() as session:
         existing = session.execute(
-            text("SELECT id, status FROM email_jobs WHERE id = :id"), {"id": job_id}
+            text("SELECT id, status, contact_id FROM email_jobs WHERE id = :id"), {"id": job_id}
         ).fetchone()
         if not existing:
             raise ServiceError("Job no encontrado.", HTTPStatus.NOT_FOUND)
-        session.execute(text("DELETE FROM email_jobs WHERE id = :id"), {"id": job_id})
-        return {"deleted": job_id}
+        status, contact_id = existing[1], existing[2]
+        if status == "processing":
+            raise ServiceError("Ese mail se está enviando en este momento: no se puede cancelar.",
+                               HTTPStatus.CONFLICT)
+        if status in ("sent", "bounced"):
+            raise ServiceError("Ese mail ya salió: no se puede cancelar.", HTTPStatus.CONFLICT)
+        session.execute(text("""
+            UPDATE email_jobs SET status = 'cancelled', claimed_at = NULL,
+                   error_message = 'Cancelado a mano desde la web'
+            WHERE id = :id
+        """), {"id": job_id})
+        still_pending = session.execute(text("""
+            SELECT 1 FROM email_jobs WHERE contact_id = :cid AND status IN ('pending', 'processing') LIMIT 1
+        """), {"cid": contact_id}).fetchone()
+        if status == "pending" and not still_pending:
+            session.execute(text("""
+                UPDATE contacts SET next_action = 'revisar_manual', updated_at = :now
+                WHERE id = :cid AND next_action IN ('enviar', 'seguir')
+            """), {"now": now_utc(), "cid": contact_id})
+            insert_history(session, event_type="email.cancelled", entity_type="contact",
+                           entity_id=str(contact_id),
+                           message="Envío cancelado a mano: el contacto pasa a Revisar manual y no se "
+                                   "vuelve a programar solo (para reactivarlo: «Volver a cola»).")
+        return {"cancelled": job_id, "deleted": job_id}
 
 
 def _today_start_utc() -> datetime:

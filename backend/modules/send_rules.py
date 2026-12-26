@@ -152,12 +152,25 @@ def evaluate_send(contact: dict, job: dict, stats: dict, rules: SendRules,
 
     company_sends = int(stats.get("company_sends_window") or 0)
     if is_company and company_sends >= COMPANY_MAX_SENDS:
-        oldest = stats.get("company_window_oldest")
-        retry = (oldest + timedelta(days=COMPANY_WINDOW_DAYS)) if oldest else now + timedelta(days=1)
+        retry = company_quota_frees_at(stats, now)
         return Verdict(False, "empresa_30_dias", retry_after=max(retry, now + timedelta(minutes=1)))
     if is_company and stats.get("domain_sent_today"):
         return Verdict(False, "dominio_hoy", retry_after=now + timedelta(days=1))
     return Verdict(True)
+
+
+def company_quota_frees_at(stats: dict, now: datetime) -> datetime:
+    """Cuándo vuelve a haber cupo para la empresa (menos de COMPANY_MAX_SENDS
+    mails en la ventana). Con 4 mails y máximo 2 tienen que vencer 3: el
+    reintento es cuando vence el 3.º más viejo, no el 1.º (antes se calculaba
+    con el más viejo y se volvía a postergar: clear.com.ar, 28/12)."""
+    times = sorted(t for t in (stats.get("company_window_times") or []) if t is not None)
+    count = int(stats.get("company_sends_window") or 0)
+    if times and count >= COMPANY_MAX_SENDS:
+        idx = min(count - COMPANY_MAX_SENDS, len(times) - 1)
+        return times[idx] + timedelta(days=COMPANY_WINDOW_DAYS)
+    oldest = stats.get("company_window_oldest")
+    return (oldest + timedelta(days=COMPANY_WINDOW_DAYS)) if oldest else now + timedelta(days=1)
 
 
 def rules_from_schedule(d: dict | None) -> SendRules:
@@ -257,6 +270,7 @@ def contact_stats(session, contact_id: int, email: str | None,
     domain_bounces = 0
     company_replies = 0
     company_sends_window, company_window_oldest = 0, None
+    company_window_times: list = []
     if domain and domain not in PUBLIC_DOMAINS:
         key = company_key(session, domain)
         domain_today = session.execute(text(f"""
@@ -268,18 +282,20 @@ def contact_stats(session, contact_id: int, email: str | None,
         domain_bounces = count_domain_bounces(session, contact_id, domain, key)
         company_replies = count_company_replies(session, contact_id, key)
         win = session.execute(text(f"""
-            SELECT COUNT(*), MIN(ej.sent_at)
+            SELECT COUNT(*), MIN(ej.sent_at), array_agg(ej.sent_at ORDER BY ej.sent_at)
             FROM email_jobs ej JOIN contacts c ON c.id = ej.contact_id
             WHERE ej.status IN ('sent', 'bounced') AND ej.sent_at IS NOT NULL
               AND ej.sent_at > now() - make_interval(days => :days)
               AND {company_key_sql('c.email')} = :key
         """), {"days": COMPANY_WINDOW_DAYS, "key": key}).fetchone()
         company_sends_window, company_window_oldest = int(win[0] or 0), win[1]
+        company_window_times = [t for t in (win[2] or []) if t is not None]
     return {"sends": int(row[0] or 0), "last_sent_at": row[1],
             "domain_sent_today": domain_today, "domain_bounces": domain_bounces,
             "company_replies": company_replies,
             "company_sends_window": company_sends_window,
-            "company_window_oldest": company_window_oldest}
+            "company_window_oldest": company_window_oldest,
+            "company_window_times": company_window_times}
 
 
 def count_domain_bounces(session, contact_id: int, domain: str, key: str | None = None) -> int:
