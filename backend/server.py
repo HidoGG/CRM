@@ -1531,6 +1531,30 @@ def update_job_offer(offer_id: int, payload: schemas.JobOfferUpdate):
     return updated
 
 
+@app.post("/job-offers/{offer_id}/reevaluate")
+@limiter.limit("20/hour")
+async def reevaluate_job_offer(request: Request, offer_id: int):
+    """Busca de nuevo el aviso en Google y lo evalúa. NO guarda: devuelve antes → después."""
+    from modules import job_search
+    try:
+        return await job_search.reevaluate_offer(offer_id)
+    except job_search.ReevaluateError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        print(f"[job_search] Error reevaluando #{offer_id}: {exc!r}")
+        raise HTTPException(status_code=502, detail="No se pudo volver a evaluar el aviso. Probá de nuevo en un rato.")
+
+
+@app.post("/job-offers/{offer_id}/reevaluate/apply")
+def apply_job_offer_reevaluation(offer_id: int):
+    """Aplica la última propuesta de «Volver a evaluar» (vale 30 minutos)."""
+    from modules import job_search
+    updated = job_search.apply_reevaluation(offer_id)
+    if not updated:
+        raise HTTPException(status_code=410, detail="La propuesta venció. Tocá «Volver a evaluar» de nuevo.")
+    return updated
+
+
 @app.get("/sector-defaults")
 def list_sector_defaults():
     from modules.industry_service import get_sector_defaults

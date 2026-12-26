@@ -20,8 +20,8 @@ export function defaultTabFilter(action) {
 
 const TAB_FILTER_LABELS = {
   hoy:               'Hoy',
-  en_cola:           'En cola',
-  enviados:          'Enviados',
+  en_cola:           'Esperan 1er mail',
+  enviados:          'Esperan recordatorio',
   todos:             'Todos',
   rebote_permanente: 'Rebote permanente',
   rebote_temporario: 'Rebote temporario',
@@ -43,8 +43,13 @@ export function artDayKey(value) {
 
 export function matchesTabFilter(contact, action, filter, { cycleStartedAt } = {}) {
   if (action === 'enviar') {
-    const isSentThisCycle = cycleStartedAt && contact.last_sent_at
-      && new Date(contact.last_sent_at) >= new Date(cycleStartedAt);
+    // "Ya recibió el 1er mail" = su próximo mail es el recordatorio (dato real
+    // de la cola). Antes era last_sent_at >= inicio del ciclo y un mail que
+    // salió minutos antes de empezar el ciclo figuraba como "no enviado".
+    const isSentThisCycle = contact.next_job_is_reminder != null
+      ? Boolean(contact.next_job_is_reminder)
+      : Boolean(cycleStartedAt && contact.last_sent_at
+        && new Date(contact.last_sent_at) >= new Date(cycleStartedAt));
 
     if (filter === 'enviados') return Boolean(isSentThisCycle);
     if (filter === 'en_cola') return !isSentThisCycle;
@@ -124,7 +129,21 @@ export function formatEstimatedSend(iso) {
   return `≈ ${when} ${ART_TIME.format(d)} hs`;
 }
 
-export function formatFollowUpLabel(value, scheduledAtIso, estimatedIso) {
+export function formatFollowUpLabel(value, scheduledAtIso, estimatedIso, note) {
+  // Una regla lo postergó (ej. «la empresa ya recibió 4 mails en 30 días»):
+  // el motivo completo va en note (tooltip / línea de abajo).
+  if (note && String(note).startsWith('En espera')) {
+    return `En espera · ${formatEstimatedSend(estimatedIso || scheduledAtIso)}`;
+  }
+  // Ya pasó la hora programada y no salió: decirlo, no mostrar «ahora» cada vez.
+  // (Si la estimación es más adelante, es el ritmo normal de 1 mail cada N
+  // minutos: no está atrasado.)
+  const now = Date.now();
+  const late = scheduledAtIso && now - new Date(scheduledAtIso).getTime() > 5 * 60_000
+    && (!estimatedIso || new Date(estimatedIso).getTime() - now < 2 * 60_000);
+  if (late) {
+    return `Atrasado (era ${formatEstimatedSend(scheduledAtIso).replace('≈ ', '')}) · sale en la próxima corrida`;
+  }
   if (estimatedIso) return `Envío ${formatEstimatedSend(estimatedIso)}`;
   if (!value) return 'Sin fecha';
   const dateValue = new Date(`${value}T00:00:00`);

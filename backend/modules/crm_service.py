@@ -718,12 +718,15 @@ def get_contacts(limit: int = 500, offset: int = 0) -> list[dict]:
         rows = session.execute(
             text(f"""
                 SELECT {_CONTACT_COLS}, ej.job_scheduled_at AS next_job_scheduled_at,
-                       ej.job_id AS next_job_id
+                       ej.job_id AS next_job_id, ej.job_is_reminder AS next_job_is_reminder,
+                       ej.job_note AS next_job_note
                 FROM contacts c
                 LEFT JOIN LATERAL (
                     -- alias propios: _CONTACT_COLS usa "id" sin prefijo y un
                     -- segundo "id" acá lo vuelve ambiguo (error de la base)
-                    SELECT id AS job_id, scheduled_at AS job_scheduled_at FROM email_jobs
+                    SELECT id AS job_id, scheduled_at AS job_scheduled_at,
+                           COALESCE(is_reminder, FALSE) AS job_is_reminder,
+                           error_message AS job_note FROM email_jobs
                     WHERE contact_id = c.id AND status = 'pending'
                     ORDER BY scheduled_at ASC LIMIT 1
                 ) ej ON true
@@ -2969,6 +2972,22 @@ def _register_send_failure(j: dict, exc: Exception, max_retries: int = 3) -> Non
         print(f"[email_jobs] No se pudo registrar fallo en DB: {db_exc}")
 
 
+def deferral_note(reason: str, stats: dict, next_try: datetime) -> str:
+    """Por qué un mail no salió a su hora y cuándo se reintenta (texto para el
+    usuario). Función pura, con tests."""
+    from modules import send_rules
+
+    when = next_try.astimezone(ART_TZ).strftime("%d/%m %H:%M")
+    texts = {
+        "empresa_30_dias": (f"la empresa ya recibió {int(stats.get('company_sends_window') or 0)} mails "
+                            f"en los últimos {send_rules.COMPANY_WINDOW_DAYS} días (máximo {send_rules.COMPANY_MAX_SENDS})"),
+        "dominio_hoy": "la empresa ya recibió un mail hoy (máximo 1 por día)",
+        "espera": "todavía no pasaron los días mínimos desde el último mail a este contacto",
+        "fuera_de_oficina": "respondió con una respuesta automática: se espera antes de insistir",
+    }
+    return f"En espera: {texts.get(reason, reason)}. Se reintenta el {when} hs."
+
+
 def _process_one_job(j: dict, rules) -> str:
     """Evalúa las reglas y, si corresponde, envía el job.
     Devuelve 'sent' | 'skipped' | 'failed' | 'gmail_paused'."""
@@ -2994,10 +3013,18 @@ def _process_one_job(j: dict, rules) -> str:
     if not verdict.ok:
         with get_session() as s:
             if verdict.retry_after:
+                # Postergado por una regla: queda escrito el motivo (cola, bandeja
+                # e historial). Antes se movía en silencio y la pantalla seguía
+                # mostrándolo como «sale hoy» (24/12: clear.com.ar, 4 mails en 30 días).
+                next_try = _first_slot_at_or_after(verdict.retry_after, rules)
+                note = deferral_note(verdict.reason, stats, next_try)
                 s.execute(text("""
-                    UPDATE email_jobs SET status = 'pending', claimed_at = NULL, scheduled_at = :t
+                    UPDATE email_jobs SET status = 'pending', claimed_at = NULL, scheduled_at = :t,
+                           error_message = :note
                     WHERE id = :id
-                """), {"t": _first_slot_at_or_after(verdict.retry_after, rules), "id": j["id"]})
+                """), {"t": next_try, "note": note[:500], "id": j["id"]})
+                insert_history(s, event_type="email.deferred", entity_type="contact",
+                               entity_id=str(j["contact_id"]), message=note)
             else:
                 s.execute(text("""
                     UPDATE email_jobs SET status = 'cancelled', error_message = :e WHERE id = :id
@@ -3065,7 +3092,7 @@ def _process_one_job(j: dict, rules) -> str:
         # Sellar la plantilla/CV que realmente se usaron (los jobs automáticos
         # tienen NULL): las estadísticas por plantilla cuentan lo enviado.
         s.execute(text("""
-            UPDATE email_jobs SET status = 'sent', sent_at = :now, claimed_at = NULL,
+            UPDATE email_jobs SET status = 'sent', sent_at = :now, claimed_at = NULL, error_message = NULL,
                 gmail_message_id = :msg_id, thread_id = :thread_id,
                 template_id = :used_tmpl, cv_file_id = :used_cv
             WHERE id = :id

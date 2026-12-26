@@ -289,7 +289,7 @@ export function HoyView({ summary, contacts, emailJobs, onRefresh }) {
         />
         <KpiCard
           icon={<IconClock />}
-          label="En cola"
+          label="Programados"
           loading={metricsLoading}
           value={stats.pending}
           sub="mails programados para salir"
@@ -683,7 +683,7 @@ function DeliveryBar({ stats }) {
       <div style={{ display: 'flex', gap: 20, marginTop: 8 }}>
         <LegendItem color="var(--green-text)" label="Entregados" value={stats.delivered} pct={stats.deliveryRate} />
         <LegendItem color="var(--red-text)"   label="Rebotes"    value={stats.bounced}   pct={stats.bounceRate} />
-        {stats.pending > 0 && <LegendItem color="var(--amber-text)" label="En cola" value={stats.pending} pct={Math.round(pPending)} />}
+        {stats.pending > 0 && <LegendItem color="var(--amber-text)" label="Programados" value={stats.pending} pct={Math.round(pPending)} />}
       </div>
     </div>
   );
