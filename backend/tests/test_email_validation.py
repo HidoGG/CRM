@@ -76,3 +76,14 @@ def test_empresa_que_ya_reboto_queda_destildada():
     assert w["decision"] == "pending" and "7 casillas" in w["reason"]
     assert any("ya rebotaron" in x for x in w["warnings"])
     assert out["rrhh@ypf.com"]["decision"] == "approve"
+
+
+def test_casillas_casi_iguales_del_mismo_dominio():
+    from modules.email_validation import similar_mailboxes
+    existing = ["recepcioncv.nqn@clear.com.ar", "tgil@clear.com.ar", "recepcioncvnqn@otra.com"]
+    assert similar_mailboxes("recepcioncvnqn@clear.com.ar", existing) == ["recepcioncv.nqn@clear.com.ar"]
+    # una letra de diferencia (6+ letras)
+    assert similar_mailboxes("recursos.humano@x.com", ["recursoshumanos@x.com"]) == ["recursoshumanos@x.com"]
+    # cortas o distintas: no avisa
+    assert similar_mailboxes("rrhh2@x.com", ["rrhh@x.com"]) == []
+    assert similar_mailboxes("tgil@clear.com.ar", existing) == []

@@ -336,8 +336,11 @@ function AuthenticatedApp({ theme, toggleTheme }) {
         const errorBody = await response.json().catch(() => ({}));
         throw new Error(errorBody.detail || 'No se pudo guardar el contacto');
       }
+      const saved = await response.json().catch(() => ({}));
       setForm(defaultForm);
       setStatusMessage('Contacto guardado correctamente.');
+      // Solo avisa: no une ni borra nada.
+      if (saved.warnings?.length) window.alert(`Contacto guardado.\n\n⚠ ${saved.warnings.join('\n⚠ ')}`);
       await refresh('contacts');
       navigate('/contactos');
       return { ok: true };

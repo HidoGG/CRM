@@ -235,3 +235,17 @@ def test_motivo_de_mail_postergado():
     assert note == ("En espera: la empresa ya recibió 4 mails en los últimos 30 días (máximo 2). "
                     "Se reintenta el 28/12 08:00 hs.")
     assert "un mail hoy" in deferral_note("dominio_hoy", {}, datetime(2026, 12, 28, 11, 0, tzinfo=timezone.utc))
+
+
+def test_reintento_cuando_se_libera_el_cupo_de_la_empresa():
+    """clear.com.ar 28/12: 4 mails en 30 días, máximo 2 → vencen 3; el reintento
+    es cuando vence el 3.º (rsanchez, 28/11 18:40 UTC), no el 1.º."""
+    from datetime import datetime, timezone
+    from modules.send_rules import company_quota_frees_at
+    t = lambda d, h, m: datetime(2026, 11, d, h, m, tzinfo=timezone.utc)
+    times = [t(26, 19, 20), t(27, 19, 20), t(28, 18, 40), t(30, 12, 0)]
+    stats = {"company_sends_window": 4, "company_window_times": times, "company_window_oldest": times[0]}
+    assert company_quota_frees_at(stats, t(30, 13, 0)) == datetime(2026, 12, 28, 18, 40, tzinfo=timezone.utc)
+    # con 2 (justo el máximo) alcanza con que venza el más viejo
+    stats2 = {"company_sends_window": 2, "company_window_times": times[2:], "company_window_oldest": times[2]}
+    assert company_quota_frees_at(stats2, t(30, 13, 0)) == datetime(2026, 12, 28, 18, 40, tzinfo=timezone.utc)

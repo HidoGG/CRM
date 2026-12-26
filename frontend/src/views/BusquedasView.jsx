@@ -282,19 +282,31 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
   const [onlyNew, setOnlyNew] = useState(false);
   const [companyFilter, setCompanyFilter] = useState('');
   const [textFilter, setTextFilter] = useState('');
+  // Agrupadas por company_key (del servidor): SLB y Schlumberger, YPF e YPF S.A.,
+  // las variantes de Adecco… quedan juntas. Se muestra el nombre más usado.
+  const companyKeyOf = (o) => o.company_key || (o.company || 'Confidencial').trim().toLowerCase();
   const companyOptions = useMemo(() => {
-    const counts = new Map();
+    const groups = new Map();
     for (const o of offers) {
+      const key = companyKeyOf(o);
+      const g = groups.get(key) || { count: 0, names: new Map() };
       const name = (o.company || 'Confidencial').trim();
-      counts.set(name, (counts.get(name) || 0) + 1);
+      g.count += 1;
+      g.names.set(name, (g.names.get(name) || 0) + 1);
+      groups.set(key, g);
     }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'));
+    return [...groups.entries()]
+      .map(([key, g]) => {
+        const label = [...g.names.entries()].sort((a, b) => b[1] - a[1] || a[0].length - b[0].length)[0][0];
+        return [key, label, g.count, g.names.size];
+      })
+      .sort((a, b) => b[2] - a[2] || a[1].localeCompare(b[1], 'es'));
   }, [offers]);
   const newCount = lastRunAt ? offers.filter((o) => o.search_run_at === lastRunAt).length : 0;
   const plainText = (v) => String(v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const filtered = offers.filter((o) => matchesScoreFilter(o, scoreFilter)
     && (!onlyNew || (lastRunAt && o.search_run_at === lastRunAt))
-    && (!companyFilter || (o.company || 'Confidencial').trim() === companyFilter)
+    && (!companyFilter || companyKeyOf(o) === companyFilter)
     && (!textFilter.trim() || plainText(`${o.title} ${o.company} ${o.location}`).includes(plainText(textFilter.trim()))));
   const extraFilters = onlyNew || companyFilter || textFilter.trim();
   // Ofertas de Gmail que no tienen ninguna palabra clave del perfil: van al final,
@@ -417,7 +429,9 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
             style={{ borderRadius: 999, border: '1px solid var(--border)', background: 'var(--surface-raised)', color: 'var(--text-primary)', padding: '5px 10px', fontSize: '0.82rem' }}
           >
             <option value="">Todas las empresas</option>
-            {companyOptions.map(([name, n]) => <option key={name} value={name}>{name} ({n})</option>)}
+            {companyOptions.map(([key, label, n, variants]) => (
+              <option key={key} value={key}>{label}{variants > 1 ? ' (y otros nombres)' : ''} ({n})</option>
+            ))}
           </select>
           <input
             type="search"
@@ -988,13 +1002,16 @@ function ReevaluateButton({ offer }) {
   const [state, setState] = useState('idle'); // idle | loading | proposal | applying
   const [proposal, setProposal] = useState(null);
   const [message, setMessage] = useState('');
+  const [showPaste, setShowPaste] = useState(false);
+  const [pasted, setPasted] = useState('');
   if (!canUseAssistant(offer)) return null; // lo que vino solo de Gmail no va a la IA
 
-  async function run() {
+  async function run(text = '') {
     setState('loading'); setMessage('');
     try {
-      setProposal(await reevaluateJobOffer(offer.id));
+      setProposal(await reevaluateJobOffer(offer.id, text));
       setState('proposal');
+      setShowPaste(false);
     } catch (err) {
       setMessage(err.message); setState('idle');
     }
@@ -1015,10 +1032,30 @@ function ReevaluateButton({ offer }) {
   const newGaps = splitLines(after.gaps);
   return (
     <>
-      <SmallButton onClick={run} disabled={state === 'loading' || state === 'applying'}>
-        {state === 'loading' ? 'Buscando el aviso… (~30 s)' : '🔄 Volver a evaluar'}
+      <SmallButton onClick={() => run()} disabled={state === 'loading' || state === 'applying'}>
+        {state === 'loading' ? 'Evaluando… (~30 s)' : '🔄 Volver a evaluar'}
+      </SmallButton>
+      <SmallButton onClick={() => setShowPaste((v) => !v)} disabled={state === 'loading' || state === 'applying'}>
+        📋 Pegar texto del aviso
       </SmallButton>
       {message && <span style={{ width: '100%', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{message}</span>}
+      {showPaste && (
+        <div style={{ width: '100%', display: 'grid', gap: 6 }}>
+          <textarea
+            value={pasted}
+            onChange={(e) => setPasted(e.target.value)}
+            rows={6}
+            placeholder="Copiá el texto del aviso desde la página del portal o de la empresa (tareas y requisitos) y pegalo acá. No pegues mails."
+            style={{ width: '100%', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-input)', color: 'var(--text-primary)', padding: 8, fontSize: '0.84rem' }}
+          />
+          <div style={{ display: 'flex', gap: 6 }}>
+            <SmallButton variant="primary" onClick={() => run(pasted)} disabled={state === 'loading' || pasted.trim().length < 80}>
+              Evaluar este texto
+            </SmallButton>
+            <SmallButton onClick={() => setShowPaste(false)}>Cerrar</SmallButton>
+          </div>
+        </div>
+      )}
       {proposal && (state === 'proposal' || state === 'applying') && (
         <div style={{ width: '100%', display: 'grid', gap: 6, padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-subtle)', fontSize: '0.84rem' }}>
           <strong>
@@ -1034,6 +1071,16 @@ function ReevaluateButton({ offer }) {
             </div>
           )}
           {after.aviso_summary && <span style={{ color: 'var(--text-muted)' }}>Lo que pide el aviso: {after.aviso_summary}</span>}
+          {proposal.pasted ? (
+            <span style={{ color: 'var(--text-muted)' }}>Fuente: el texto que pegaste.</span>
+          ) : proposal.sources?.length > 0 && (
+            <span style={{ color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
+              Fuentes que usó Google:{' '}
+              {proposal.sources.map((u, i) => (
+                <span key={u}>{i > 0 && ' · '}<a href={u} target="_blank" rel="noopener noreferrer">{(() => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } })()}</a></span>
+              ))}
+            </span>
+          )}
           {['D', 'F'].includes(after.score) && offer.status === 'result' && (
             <span style={{ color: 'var(--amber-text)' }}>
               Si aplicás, sale de Resultados (ahí no se muestran las notas D y F).

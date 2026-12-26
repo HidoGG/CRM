@@ -239,8 +239,12 @@ export async function searchJobOffers() {
 }
 
 /** «Volver a evaluar»: busca de nuevo el aviso y devuelve { before, after } (no guarda). */
-export async function reevaluateJobOffer(id) {
-  const res = await apiFetch(`${API_BASE}/job-offers/${id}/reevaluate`, { method: 'POST' });
+export async function reevaluateJobOffer(id, pastedText = '') {
+  const res = await apiFetch(`${API_BASE}/job-offers/${id}/reevaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(pastedText ? { text: pastedText } : {}),
+  });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     if (res.status === 429) throw new Error('Volviste a evaluar muchas ofertas seguidas. Esperá un rato.');

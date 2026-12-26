@@ -12,6 +12,7 @@ Las sugerencias son AVISOS: nunca se corrige nada solo.
 """
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
@@ -103,6 +104,31 @@ def suggest_domain(domain: str, known: dict[str, int]) -> str | None:
     return best if best_d <= 2 else None
 
 
+def _mailbox_key(local: str) -> str:
+    return re.sub(r"[._\-+]", "", (local or "").lower())
+
+
+def similar_mailboxes(email: str, existing_emails) -> list[str]:
+    """Casillas YA cargadas del mismo dominio con un usuario casi igual:
+    igual sin puntos/guiones ("recepcioncvnqn" = "recepcioncv.nqn") o a una
+    letra de distancia (6+ letras). Solo para AVISAR: nunca se unen ni se
+    destildan. Función pura, con tests."""
+    email = (email or "").strip().lower()
+    local, _, dom = email.partition("@")
+    if not dom:
+        return []
+    key = _mailbox_key(local)
+    out = []
+    for other in sorted({(e or "").strip().lower() for e in existing_emails}):
+        o_local, _, o_dom = other.partition("@")
+        if o_dom != dom or other == email:
+            continue
+        o_key = _mailbox_key(o_local)
+        if o_key == key or (min(len(key), len(o_key)) >= 6 and levenshtein(o_key, key) <= 1):
+            out.append(other)
+    return out
+
+
 def validate_candidates(candidates: list[dict], known_domains: dict[str, int],
                         existing_emails: set[str], mx: dict[str, bool | None] | None = None,
                         bounced_domains: dict[str, int] | None = None) -> list[dict]:
@@ -175,6 +201,9 @@ def validate_candidates(candidates: list[dict], known_domains: dict[str, int],
                 c["reason"] = f"Casi igual a un contacto existente: {near}"
             if near:
                 warnings.append(f"Casi igual a un contacto que ya tenés: {near}")
+            for twin in similar_mailboxes(email, existing_emails)[:3]:
+                warnings.append(f"Ya tenés una casilla parecida en la misma empresa: {twin} "
+                                "(¿es la misma escrita de otra forma?)")
         c["warnings"] = warnings
         c["suggested_email"] = suggested
         out.append(c)

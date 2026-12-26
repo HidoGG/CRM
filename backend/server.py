@@ -1531,13 +1531,18 @@ def update_job_offer(offer_id: int, payload: schemas.JobOfferUpdate):
     return updated
 
 
+class ReevaluatePayload(BaseModel):
+    text: str | None = None  # texto del aviso pegado por el usuario (opcional)
+
+
 @app.post("/job-offers/{offer_id}/reevaluate")
 @limiter.limit("20/hour")
-async def reevaluate_job_offer(request: Request, offer_id: int):
-    """Busca de nuevo el aviso en Google y lo evalúa. NO guarda: devuelve antes → después."""
+async def reevaluate_job_offer(request: Request, offer_id: int, payload: ReevaluatePayload | None = None):
+    """Busca de nuevo el aviso en Google (o evalúa el texto pegado) y lo evalúa.
+    NO guarda: devuelve antes → después."""
     from modules import job_search
     try:
-        return await job_search.reevaluate_offer(offer_id)
+        return await job_search.reevaluate_offer(offer_id, (payload.text if payload else None))
     except job_search.ReevaluateError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
