@@ -512,6 +512,12 @@ function SearchSummary({ summary, saved = false }) {
   if (internet?.other_zone) internetParts.push(`${internet.other_zone} de otra zona`);
   if (internet?.excluded) internetParts.push(`${internet.excluded} de empresas excluidas`);
   if (internet?.expired) internetParts.push(`${plural(internet.expired, 'vencida', 'vencidas')} (fueron directo a Descartadas)`);
+  const verify = internet?.verify;
+  const verifyParts = [];
+  if (verify?.checked) verifyParts.push(`${plural(verify.checked, 'nota A/B verificada', 'notas A/B verificadas')} con el aviso completo`);
+  if (verify?.lowered) verifyParts.push(`${verify.lowered} bajaron al verificarlas`);
+  if (verify?.dismissed) verifyParts.push(`${verify.dismissed} quedaron en D/F y fueron a Descartadas (con el motivo, se pueden restaurar)`);
+  if (verify?.unverified && !verify?.quota_hit) verifyParts.push(`${plural(verify.unverified, 'quedó', 'quedaron')} como «Nota sin verificar»`);
 
   const gmailParts = [];
   if (gmail?.already_known) gmailParts.push(`${plural(gmail.already_known, 'repetida', 'repetidas')} (ya estaban en tu lista, guardadas o descartadas)`);
@@ -529,6 +535,9 @@ function SearchSummary({ summary, saved = false }) {
   if (clean?.expired) cleanParts.push(`${plural(clean.expired, 'oferta vencida', 'ofertas vencidas')}`);
   if (clean?.excluded) cleanParts.push(`${clean.excluded} de empresas excluidas`);
   const warnings = [summary.internet_error, summary.gmail_error].filter(Boolean);
+  if (verify?.quota_hit) {
+    warnings.push(`Se llegó al límite de uso de Gemini: ${plural(verify.unverified, 'oferta quedó', 'ofertas quedaron')} como «Nota sin verificar». Podés verificarlas después con «Volver a evaluar».`);
+  }
   if (summary.gmail?.skipped === 'no_labels') {
     warnings.push('Gmail: todavía no elegiste etiquetas. Tocá «✉️ Etiquetas de Gmail».');
   }
@@ -574,6 +583,9 @@ function SearchSummary({ summary, saved = false }) {
             ✉️ Gmail: {plural(gmail.new, 'nueva', 'nuevas')} — {plural(gmail.mails_read, 'mail leído', 'mails leídos')}.
             {gmailParts.length > 0 && ` (${gmailParts.join(' · ')})`}
           </span>
+        )}
+        {verifyParts.length > 0 && (
+          <span>🔎 Verificación: {verifyParts.join(' · ')}.</span>
         )}
         {appParts.length > 0 && (
           <span>📬 Avisos de postulación: {appParts.join(' · ')}.</span>
@@ -752,6 +764,7 @@ const AUTO_REASON_TEXT = {
   empresa_excluida: 'La sacó el sistema: la empresa está en «Empresas excluidas».',
   ya_postulado: 'Movida por el sistema: llegó un mail que confirma esta postulación.',
   rechazado: 'Movida por el sistema: llegó un mail de rechazo de esta postulación.',
+  verificada_df: 'La sacó el sistema: al verificar el aviso completo la nota bajó a D o F (el motivo copiado del aviso está arriba).',
 };
 
 function DismissedTab({ offers, busyId, onRestore }) {
@@ -869,6 +882,23 @@ function SavedOfferCard({ offer, busy, onPatch, onRemove, onAnalyze }) {
 
 // ── Piezas comunes ────────────────────────────────────────────────────────────
 
+// Nota A/B de la IA que todavía no se comprobó buscando el aviso puntual
+// (job_offers.verified_at). «Buscar» verifica solo las A/B nuevas; el resto se
+// verifica con «Volver a evaluar» → Aplicar.
+const VERIFY_NOTE_TEXT = {
+  tope: 'en esa búsqueda había más A/B nuevas que las que se verifican por vez',
+  limite_gemini: 'se llegó al límite de uso de Gemini',
+  no_encontrado: 'Google no encontró el aviso puntual',
+  error: 'falló la verificación',
+};
+const isUnverified = (offer) =>
+  !isGmailOnly(offer) && ['A', 'B'].includes(offer.score) && !offer.verified_at;
+const unverifiedHint = (offer) => {
+  const why = VERIFY_NOTE_TEXT[offer.verify_note];
+  return `La nota salió del resumen corto de Google, sin leer el aviso completo${why ? ` (${why})` : ''}. ` +
+    'Tocá «🔄 Volver a evaluar» para verificarla.';
+};
+
 function OfferCard({ offer, isNew = false, compact = false, children }) {
   const gmailOnly = isGmailOnly(offer);
   const score = gmailOnly
@@ -908,6 +938,11 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>{offer.title}</h3>
             {isNew && <Tag bg="var(--accent-subtle)" color="var(--accent)">Nueva</Tag>}
+            {isUnverified(offer) && (
+              <span title={unverifiedHint(offer)} style={{ display: 'inline-flex' }}>
+                <Tag bg="var(--amber-bg)" color="var(--amber-text)">Nota sin verificar</Tag>
+              </span>
+            )}
             {fromInternet && <Tag bg="var(--blue-subtle)" color="var(--blue)">🌐 Internet</Tag>}
             {fromGmail && <Tag bg="var(--surface-subtle)" color="var(--text-secondary)">✉️ {gmailSealText(offer)}</Tag>}
             {gmailOnly && <Tag bg="var(--amber-bg)" color="var(--amber-text)">Sin evaluar por IA</Tag>}
@@ -1062,6 +1097,9 @@ function ReevaluateButton({ offer }) {
             Nueva evaluación: nota {before.score || '—'} → {after.score || '—'}
             {before.score === after.score ? ' (igual)' : ''}
           </strong>
+          {after.title && after.title !== before.title && (
+            <span>Título del aviso: «{after.title}» (antes: «{before.title}»)</span>
+          )}
           {after.reason && <span>📌 {after.reason}</span>}
           {newGaps.length > 0 && (
             <div style={{ display: 'grid', gap: 2 }}>
@@ -1083,7 +1121,7 @@ function ReevaluateButton({ offer }) {
           )}
           {['D', 'F'].includes(after.score) && offer.status === 'result' && (
             <span style={{ color: 'var(--amber-text)' }}>
-              Si aplicás, sale de Resultados (ahí no se muestran las notas D y F).
+              Si aplicás, pasa a Descartadas con este motivo (se puede restaurar).
             </span>
           )}
           <div style={{ display: 'flex', gap: 6 }}>

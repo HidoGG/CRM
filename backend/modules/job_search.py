@@ -95,6 +95,9 @@ Si una oferta es de otra provincia, poné "provincia": "Otra".
 DESCARTAR (nota F): exigen 3+ años de experiencia específica en supervisión / company man; puestos
 Senior / Jefe / Gerente con experiencia previa en ese puesto como excluyente; exigen título de
 ingeniero; 100% administrativos sin componente técnico.
+Una nota D o F SIEMPRE necesita "cita_descarte": la frase del aviso que lo descarta, copiada
+TEXTUALMENTE de los resultados (letra por letra). Un sistema automático la busca en el texto:
+si no está, la nota sube a C. Si el aviso no dice algo concreto que lo descarte, la nota es C o más.
 SUMAN: Training / Trainee / Junior / Asistente / en formación; empresas con programas de carrera
 (YPF, Tecpetrol, PAE, Shell, TotalEnergies, SLB, Halliburton, Weatherford); piden título técnico;
 coinciden con sus certificaciones (BOP, Well Control, H2S) o con su habilitación para Enganchador.
@@ -131,7 +134,7 @@ Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofert
 [
   {
     "empresa": "nombre o 'Confidencial'",
-    "puesto": "título exacto del aviso",
+    "puesto": "título EXACTO del aviso, copiado tal cual: sin agregarle nivel (Trainee, Semi-Senior…), aclaraciones ni paréntesis que el aviso no tenga",
     "ubicacion": "localidad",
     "provincia": "Neuquén" | "Río Negro" | "Otra",
     "portal": "LinkedIn / Bumeran / ...",
@@ -142,6 +145,7 @@ Respondé SOLO con un array JSON (sin texto antes ni después), máximo 20 ofert
     "no_cumple": ["requisito clave que NO cumple", "..."],
     "excluyentes_no_cumple": ["requisito que el aviso marca como EXCLUYENTE / obligatorio y el perfil no tiene", "..."],
     "a_confirmar": ["requisito del aviso que el perfil no menciona", "..."],
+    "cita_descarte": "SOLO si la nota es D o F: la frase del aviso que lo descarta, copiada TEXTUALMENTE de los resultados (de 3 a 25 palabras seguidas, ej. 'mínimo 5 años de experiencia en TRS'); '' si la nota es A, B o C",
     "razon": "1 línea",
     "cv_id": el número de id de uno de los CVS DISPONIBLES (los recibís al final del mensaje), o null,
     "resumen_aviso": "2-5 líneas con lo que pide el aviso (tareas, requisitos, régimen)"
@@ -363,14 +367,58 @@ def cap_score(score: str, gaps: list[str], excluding: list[str], aviso_summary: 
     return score, ""
 
 
+DISCARD_QUOTE_MIN_WORDS = 3
+
+
+def quote_in_source(quote: str | None, source_text: str | None) -> bool:
+    """¿La frase está de verdad en el texto del aviso? (sin acentos, signos ni
+    mayúsculas; palabras enteras). Control SIN IA."""
+    q = offer_text.plain(quote)
+    return len(q.split()) >= DISCARD_QUOTE_MIN_WORDS and f" {q} " in f" {offer_text.plain(source_text)} "
+
+
+def floor_low_score(score: str, quote: str | None, source_text: str | None) -> tuple[str, str]:
+    """Una nota D o F solo vale con el motivo copiado del aviso (quote_in_source).
+    Sin eso, como mucho C: la IA a veces descarta sin que el aviso lo diga
+    (Serial de la Torre: F un día, C otro, con el mismo aviso)."""
+    if score not in ("D", "F") or quote_in_source(quote, source_text):
+        return score, ""
+    return "C", f"nota ajustada de {score} a C: el motivo de descarte no está en el texto del aviso"
+
+
+_BRACKETS_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+
+
+def clean_title(title: str, source_text: str | None) -> str:
+    """El título tiene que ser el del aviso: se sacan los paréntesis / corchetes
+    que no aparecen en el texto que trajo Google (la IA agregó «(Trainee /
+    Semi-Senior)» a un aviso que no lo decía). Sin texto para comparar, igual."""
+    if not source_text:
+        return title
+    src = f" {offer_text.plain(source_text)} "
+
+    def keep_or_drop(m: re.Match) -> str:
+        inner = offer_text.plain(m.group(0))
+        return m.group(0) if not inner or f" {inner} " in src else " "
+
+    cleaned = re.sub(r"\s+", " ", _BRACKETS_RE.sub(keep_or_drop, title)).strip(" -–—·/,")
+    return cleaned or title
+
+
 def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] | None = None,
-                 cvs: list[dict] | None = None) -> dict | None:
-    title = str(item.get("puesto") or "").strip()
+                 cvs: list[dict] | None = None, source_text: str = "") -> dict | None:
+    """source_text: el texto del que salió la oferta (lo que trajo Google o el
+    aviso pegado). Contra él se controlan el título y el motivo de una D/F."""
+    title = clean_title(str(item.get("puesto") or "").strip(), source_text)
     if not title:
         return None
     score = str(item.get("score") or "").strip().upper()[:1]
     if score not in {"A", "B", "C", "D", "F"}:
         score = "C"
+    discard_quote = str(item.get("cita_descarte") or "").strip()
+    score, floor_note = floor_low_score(score, discard_quote, source_text)
+    if score not in ("D", "F"):
+        discard_quote = ""
     provincia = _normalize_text(item.get("provincia"))
     url = str(item.get("url") or "").strip() or None
     # Gemini a veces devuelve el link de redirección de Google → se cambia por el real
@@ -391,8 +439,11 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
     aviso_summary = str(item.get("resumen_aviso") or "").strip()
     score, cap_note = cap_score(score, gaps, excluding, aviso_summary)
     reason = verify_reason(str(item.get("razon") or "").strip())
-    if cap_note:
-        reason = f"{reason} (⚖ {cap_note})" if reason else f"⚖ {cap_note}"
+    for note in (floor_note, cap_note):
+        if note:
+            reason = f"{reason} (⚖ {note})" if reason else f"⚖ {note}"
+    if discard_quote:
+        reason = f"{reason} (📌 del aviso: «{discard_quote}»)"
     return {
         "title": title[:300],
         "company": (str(item.get("empresa") or "").strip() or "Confidencial")[:200],
@@ -410,7 +461,18 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
         "cv_file_id": cv_id,
         "aviso_summary": aviso_summary[:3000],
         "url_verified": bool(key and _is_specific_page(url) and unquote(key) in verified_keys),
+        "discard_quote": discard_quote,
+        "verified_at": None,
+        "verify_note": None,
     }
+
+
+# Claves del dict de _clean_offer que NO son columnas de job_offers.
+_NOT_COLUMNS = {"provincia", "discard_quote"}
+
+
+def _db_params(offer: dict) -> dict:
+    return {k: v for k, v in offer.items() if k not in _NOT_COLUMNS}
 
 
 _ALLOWED_PROVINCES = {"neuquén", "neuquen", "río negro", "rio negro"}
@@ -639,12 +701,12 @@ async def _run_internet(run_at) -> dict:
     items = await _evaluate(results_text, cvs)
 
     found = len(items)
-    low_score = other_zone = known = broken_links = merged = excluded = expired = 0
+    low_score = other_zone = known = broken_links = merged = excluded = expired = verified_df = 0
     inserted_ids: list[int] = []
 
     candidates: list[dict] = []
     for item in items:
-        offer = _clean_offer(item, verified_keys, redirects, cvs)
+        offer = _clean_offer(item, verified_keys, redirects, cvs, source_text=results_text)
         if not offer:
             continue
         if offer["score"] in {"D", "F"}:
@@ -673,22 +735,24 @@ async def _run_internet(run_at) -> dict:
         offer["url_key"] = url_key(offer["url"])  # un link genérico no sirve para deduplicar
         offer["url_verified"] = check["link_status"] == offer_links.CONFIRMADO
 
+    # Verificación de las A/B que se guardan por primera vez (las ya guardadas
+    # no se tocan: «Buscar» no las vuelve a verificar).
+    with Session(engine) as db:
+        fresh = [o for o in candidates
+                 if (row := _existing_offer(db, o)) is None or row[1] == "gmail"]
+    verify = await verify_new_offers(fresh, cvs, run_at)
+
     with Session(engine) as db:
         for offer in candidates:
             dkey = dedupe_key(offer["company"], offer["title"])
-            exists = db.execute(
-                text("""
-                    SELECT id, origin FROM job_offers
-                    WHERE dedupe_key = :dkey OR (CAST(:ukey AS TEXT) IS NOT NULL AND url_key = :ukey)
-                    ORDER BY id LIMIT 1
-                """),
-                {"dkey": dkey, "ukey": offer["url_key"]},
-            ).fetchone()
+            exists = _existing_offer(db, offer)
+            # Bajó a D/F al verificar el aviso → Descartadas con el motivo (se puede restaurar)
+            low_verified = bool(offer.get("verified_at")) and offer["score"] in ("D", "F")
             if exists and exists[1] == "gmail":
                 # Ya estaba por una alerta de Gmail: queda UNA tarjeta con los dos
                 # sellos, y los datos visibles pasan a ser los de internet (así lo
                 # que después se le muestre a la IA no viene de un mail).
-                _merge_internet_into_gmail(db, int(exists[0]), offer, run_at)
+                _merge_internet_into_gmail(db, int(exists[0]), offer, run_at, dismiss=low_verified)
                 merged += 1
                 continue
             if exists:
@@ -706,20 +770,23 @@ async def _run_internet(run_at) -> dict:
                                             cv_file_id,
                                             aviso_summary, url_verified, status, search_run_at,
                                             link_status, link_note, link_checked_at, url_previous,
-                                            auto_reason, created_at, updated_at)
+                                            auto_reason, verified_at, verify_note, created_at, updated_at)
                     VALUES (:title, :company, :location, :source, :url, :url_key, :dkey,
                             :posted_text, :score, :meets, :gaps, :reason, :cv_recommended,
                             :cv_file_id,
                             :aviso_summary, :url_verified, :status, :run_at,
-                            :link_status, :link_note, :run_at, :url_previous, :auto_reason, :run_at, :run_at)
+                            :link_status, :link_note, :run_at, :url_previous, :auto_reason,
+                            :verified_at, :verify_note, :run_at, :run_at)
                     ON CONFLICT DO NOTHING
                     RETURNING id
                 """),
-                {**{k: v for k, v in offer.items() if k != "provincia"}, "dkey": dkey, "run_at": run_at,
-                 "status": "dismissed" if is_expired else "result",
-                 "auto_reason": "vencida" if is_expired else None},
+                {**_db_params(offer), "dkey": dkey, "run_at": run_at,
+                 "status": "dismissed" if (is_expired or low_verified) else "result",
+                 "auto_reason": "vencida" if is_expired else ("verificada_df" if low_verified else None)},
             ).fetchone()
-            if new_id and not is_expired:
+            if new_id and low_verified and not is_expired:
+                verified_df += 1
+            elif new_id and not is_expired:
                 inserted_ids.append(int(new_id[0]))
             else:
                 known += 1
@@ -736,10 +803,23 @@ async def _run_internet(run_at) -> dict:
         "excluded": excluded,
         "expired": expired,
         "sources": len(sources),
+        "verify": {**verify, "dismissed": verified_df},
     }
 
 
-def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at) -> None:
+def _existing_offer(db: Session, offer: dict):
+    """(id, origin) de la oferta ya guardada con la misma clave o link, o None."""
+    return db.execute(
+        text("""
+            SELECT id, origin FROM job_offers
+            WHERE dedupe_key = :dkey OR (CAST(:ukey AS TEXT) IS NOT NULL AND url_key = :ukey)
+            ORDER BY id LIMIT 1
+        """),
+        {"dkey": dedupe_key(offer["company"], offer["title"]), "ukey": offer.get("url_key")},
+    ).fetchone()
+
+
+def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at, dismiss: bool = False) -> None:
     """Pisa TODOS los datos visibles con los de internet (también `url`, que es
     lo único que puede llegar a la IA). El link del aviso que vino en el mail se
     guarda en `mail_link` (solo para mostrar si internet no trajo uno confirmado)
@@ -760,10 +840,14 @@ def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at) 
                 posted_text = :posted_text, score = :score, meets = :meets, gaps = :gaps,
                 reason = :reason, cv_recommended = :cv_recommended, cv_file_id = :cv_file_id,
                 aviso_summary = :aviso_summary, url_verified = :url_verified,
-                ai_evaluated = TRUE, keyword_score = NULL, origin = 'both', updated_at = :run_at
+                ai_evaluated = TRUE, keyword_score = NULL, origin = 'both',
+                verified_at = :verified_at, verify_note = :verify_note,
+                status = CASE WHEN :dismiss AND status = 'result' THEN 'dismissed' ELSE status END,
+                auto_reason = CASE WHEN :dismiss AND status = 'result' THEN 'verificada_df' ELSE auto_reason END,
+                updated_at = :run_at
             WHERE id = :id
         """),
-        {**{k: v for k, v in offer.items() if k != "provincia"}, "id": offer_id, "run_at": run_at},
+        {**_db_params(offer), "id": offer_id, "run_at": run_at, "dismiss": dismiss},
     )
 
 
@@ -953,20 +1037,34 @@ def update_offer(offer_id: int, payload) -> dict | None:
 
 _REEVAL_TTL = 30 * 60
 _REEVAL_PROPOSALS: dict[int, tuple[float, dict]] = {}
-_REEVAL_FIELDS = ("score", "meets", "gaps", "reason", "aviso_summary", "cv_recommended", "cv_file_id")
+_REEVAL_FIELDS = ("title", "score", "meets", "gaps", "reason", "aviso_summary", "cv_recommended", "cv_file_id")
 
 
 class ReevaluateError(RuntimeError):
     pass
 
 
+class GeminiQuotaError(ReevaluateError):
+    """Se llegó al límite de uso de Gemini (429 / RESOURCE_EXHAUSTED)."""
+
+
+def is_quota_error(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    text_ = str(exc)
+    return code == 429 or "RESOURCE_EXHAUSTED" in text_ or "429" in text_[:40]
+
+
 def _reeval_prompt(offer: dict) -> str:
     where = offer.get("location") or "Neuquén / Río Negro"
+    # Sin los paréntesis del título guardado: pueden ser un agregado de la IA
+    # («(Trainee / Semi-Senior)») y la búsqueda los repetiría como si fueran del aviso.
+    title = re.sub(r"\s+", " ", _BRACKETS_RE.sub(" ", offer["title"])).strip() or offer["title"]
     return (
-        f"Buscá en Google el aviso de trabajo «{offer['title']}» de {offer.get('company') or 'empresa sin nombre'} "
+        f"Buscá en Google el aviso de trabajo «{title}» de {offer.get('company') or 'empresa sin nombre'} "
         f"en {where}, Argentina. Abrí el aviso (el sitio de la empresa o el portal) y copiá TODO lo que pide: "
-        "tareas, requisitos, cuáles son excluyentes u obligatorios, años de experiencia, títulos, licencias de "
-        "conducir, cursos, régimen y lugar. Incluí el link del aviso y la fecha de publicación original si aparece. "
+        "el título exacto del aviso, tareas, requisitos, cuáles son excluyentes u obligatorios, años de "
+        "experiencia, títulos, licencias de conducir, cursos, régimen y lugar. Copiá los requisitos con las "
+        "palabras del aviso. Incluí el link del aviso y la fecha de publicación original si aparece. "
         "Si no encontrás ESE aviso, decilo y no inventes."
     )
 
@@ -982,20 +1080,38 @@ async def reevaluate_offer(offer_id: int, pasted_text: str | None = None) -> dic
         raise ReevaluateError("No encontré la oferta.")
     if offer.get("origin") == "gmail":
         raise ReevaluateError("Esta oferta vino solo de una alerta de Gmail: por privacidad no se manda a la IA.")
+    with Session(engine) as db:
+        cvs = _cv_catalog(db)
     pasted = (pasted_text or "").strip()
     if pasted:
         if len(pasted) < 80:
             raise ReevaluateError("Pegá el texto completo del aviso (tareas y requisitos).")
         results_text = (f"AVISO PEGADO POR EL USUARIO (empresa: {offer.get('company') or '?'}, "
                         f"puesto: {offer['title']}):\n\n{pasted[:PASTED_MAX_CHARS]}")
-        return await _finish_reevaluation(offer, results_text, {}, set(), sources=[], pasted=True)
-    return await _search_and_reevaluate(offer)
+        match = await _evaluate_match(offer, results_text, {}, set(), cvs, pasted=True)
+        sources = []
+    else:
+        match, sources = await research_offer(offer, cvs)
+    if match is None:
+        raise ReevaluateError(
+            "No encontré ese aviso en Google (puede que ya no esté publicado). No cambié nada. "
+            "Si lo tenés abierto, pegá el texto del aviso." if not pasted else
+            "No pude leer un aviso en el texto pegado. No cambié nada.")
+    after = {k: match.get(k) for k in _REEVAL_FIELDS}
+    after["reason"] = ((after.get("reason") or "") + (" (🔄 vuelta a evaluar con el texto pegado)" if pasted
+                                                      else " (🔄 vuelta a evaluar)")).strip()
+    _REEVAL_PROPOSALS[offer_id] = (time.monotonic(), after)
+    return {"offer_id": offer_id, "before": {k: offer.get(k) for k in _REEVAL_FIELDS}, "after": after,
+            "discard_quote": match.get("discard_quote") or "",
+            "sources": sources, "pasted": pasted}
 
 
-async def _search_and_reevaluate(offer: dict) -> dict:
+async def research_offer(offer: dict, cvs: list[dict]) -> tuple[dict | None, list[str]]:
+    """Busca ESE aviso en Google y lo evalúa con las reglas de siempre.
+    Devuelve (evaluación o None si no lo encontró, links que usó Google).
+    Límite de Gemini → GeminiQuotaError; Google no buscó → ReevaluateError."""
     from google.genai import types
 
-    offer_id = offer["id"]
     resp = None
     for attempt in range(2):
         try:
@@ -1005,7 +1121,10 @@ async def _search_and_reevaluate(offer: dict) -> dict:
                                                    temperature=0.2),
             )
         except Exception as exc:
-            print(f"[job_search] Reevaluar #{offer_id} (intento {attempt + 1}): {exc!r}")
+            if is_quota_error(exc):
+                raise GeminiQuotaError("Se llegó al límite de uso de Gemini.") from exc
+            print(f"[job_search] Reevaluar «{offer.get('title', '')[:40]}» (intento {attempt + 1}): {exc!r}")
+            resp = None
             continue
         if _grounding_uris(resp):
             break
@@ -1019,48 +1138,128 @@ async def _search_and_reevaluate(offer: dict) -> dict:
         results_text = results_text.replace(short, real)
     verified_keys = {k for k in (_url_key_loose(u) for u in redirects.values()) if k}
     sources = [u for u in dict.fromkeys(redirects.values()) if u][:6]
-    return await _finish_reevaluation(offer, results_text, redirects, verified_keys, sources=sources)
+    return await _evaluate_match(offer, results_text, redirects, verified_keys, cvs), sources
 
 
-async def _finish_reevaluation(offer: dict, results_text: str, redirects: dict, verified_keys: set,
-                               sources: list[str], pasted: bool = False) -> dict:
-    offer_id = offer["id"]
-    with Session(engine) as db:
-        cvs = _cv_catalog(db)
-    items = await _evaluate(results_text, cvs)
-    cleaned = [c for c in (_clean_offer(i, verified_keys, redirects, cvs) for i in items) if c]
+async def _evaluate_match(offer: dict, results_text: str, redirects: dict, verified_keys: set,
+                          cvs: list[dict], pasted: bool = False) -> dict | None:
+    try:
+        items = await _evaluate(results_text, cvs)
+    except Exception as exc:
+        if is_quota_error(exc):
+            raise GeminiQuotaError("Se llegó al límite de uso de Gemini.") from exc
+        raise
+    cleaned = [c for c in (_clean_offer(i, verified_keys, redirects, cvs, source_text=results_text)
+                           for i in items) if c]
     target = dedupe_key(offer.get("company"), offer.get("title"))
     match = next((c for c in cleaned if dedupe_key(c["company"], c["title"]) == target), None)
     if match is None and len(cleaned) == 1 and (
             pasted or offer_text.company_key(cleaned[0]["company"]) == offer_text.company_key(offer.get("company"))):
         match = cleaned[0]
-    if match is None:
-        raise ReevaluateError(
-            "No encontré ese aviso en Google (puede que ya no esté publicado). No cambié nada. "
-            "Si lo tenés abierto, pegá el texto del aviso." if not pasted else
-            "No pude leer un aviso en el texto pegado. No cambié nada.")
-    after = {k: match.get(k) for k in _REEVAL_FIELDS}
-    after["reason"] = (after.get("reason") or "") + (" (🔄 vuelta a evaluar con el texto pegado)" if pasted
-                                                     else " (🔄 vuelta a evaluar)")
-    after["reason"] = after["reason"].strip()
-    _REEVAL_PROPOSALS[offer_id] = (time.monotonic(), after)
-    return {"offer_id": offer_id, "before": {k: offer.get(k) for k in _REEVAL_FIELDS}, "after": after,
-            "sources": sources, "pasted": pasted}
+    return match
+
+
+# ── Verificación de las A y B nuevas dentro de «Buscar» ─────────────────────
+# La nota de «Buscar» sale del resumen corto de Google; buscando el aviso
+# puntual (research_offer) aparece lo que pide de verdad. Solo ofertas que se
+# van a guardar por primera vez: una ya guardada no se vuelve a verificar.
+
+VERIFY_MAX_PER_SEARCH = 8
+VERIFY_PARALLEL = 3
+VERIFY_TIMEOUT_S = 120
+_SCORE_ORDER = "ABCDF"
+VERIFY_NOTES = {
+    "tope": "había más A/B nuevas que el tope de verificación por búsqueda",
+    "limite_gemini": "se llegó al límite de uso de Gemini",
+    "no_encontrado": "Google no encontró el aviso puntual",
+    "error": "falló la verificación",
+}
+
+
+def apply_verification(offer: dict, match: dict, when) -> None:
+    """Pisa la evaluación de `offer` con la verificada (match) y deja la marca."""
+    old = offer["score"]
+    for k in _REEVAL_FIELDS:
+        if match.get(k) is not None:
+            offer[k] = match[k]
+    offer["discard_quote"] = match.get("discard_quote") or ""
+    new = offer["score"]
+    if new == old:
+        tag = "✔ nota verificada con el aviso"
+    elif _SCORE_ORDER.index(new) > _SCORE_ORDER.index(old):
+        tag = f"⬇ bajó de {old} a {new} al verificar el aviso"
+    else:
+        tag = f"⬆ subió de {old} a {new} al verificar el aviso"
+    offer["reason"] = f"{offer.get('reason') or ''} ({tag})".strip()
+    offer["verified_at"] = when
+    offer["verify_note"] = None
+
+
+async def verify_new_offers(offers: list[dict], cvs: list[dict], when,
+                            research=None) -> dict:
+    """Verifica (en el lugar) las A/B de `offers`. Nunca hace fallar la búsqueda:
+    lo que no se pudo verificar queda con verify_note (→ «Nota sin verificar»)."""
+    research = research or research_offer
+    targets = [o for o in offers if o["score"] in ("A", "B")]
+    stats = {"checked": 0, "lowered": 0, "to_df": 0, "unverified": 0, "quota_hit": False}
+    sem = asyncio.Semaphore(VERIFY_PARALLEL)
+
+    async def one(index: int, offer: dict) -> None:
+        if index >= VERIFY_MAX_PER_SEARCH:
+            offer["verify_note"] = "tope"
+            return
+        async with sem:
+            if stats["quota_hit"]:
+                offer["verify_note"] = "limite_gemini"
+                return
+            try:
+                match, _ = await asyncio.wait_for(research(offer, cvs), VERIFY_TIMEOUT_S)
+            except GeminiQuotaError:
+                stats["quota_hit"] = True
+                offer["verify_note"] = "limite_gemini"
+                return
+            except Exception as exc:
+                print(f"[job_search] No se pudo verificar «{offer.get('title', '')[:40]}»: {exc!r}")
+                offer["verify_note"] = "error"
+                return
+        if match is None:
+            offer["verify_note"] = "no_encontrado"
+            return
+        old = offer["score"]
+        apply_verification(offer, match, when)
+        stats["checked"] += 1
+        if _SCORE_ORDER.index(offer["score"]) > _SCORE_ORDER.index(old):
+            stats["lowered"] += 1
+        if offer["score"] in ("D", "F"):
+            stats["to_df"] += 1
+
+    await asyncio.gather(*(one(i, o) for i, o in enumerate(targets)))
+    stats["unverified"] = sum(1 for o in targets if o.get("verify_note"))
+    return stats
 
 
 def apply_reevaluation(offer_id: int) -> dict | None:
-    """Aplica la propuesta guardada por reevaluate_offer (30 min). None si venció."""
+    """Aplica la propuesta guardada por reevaluate_offer (30 min). None si venció.
+    Si queda en D/F y estaba en Resultados → Descartadas (se puede restaurar)."""
     entry = _REEVAL_PROPOSALS.pop(offer_id, None)
     if not entry or time.monotonic() - entry[0] > _REEVAL_TTL:
         return None
     after = entry[1]
+    current = get_offer(offer_id) or {}
+    title = after.get("title") or current.get("title")
     with Session(engine) as db:
         db.execute(text("""
-            UPDATE job_offers SET score = :score, meets = :meets, gaps = :gaps, reason = :reason,
+            UPDATE job_offers SET title = :title, dedupe_key = :dkey,
+                   score = :score, meets = :meets, gaps = :gaps, reason = :reason,
                    aviso_summary = COALESCE(NULLIF(:aviso_summary, ''), aviso_summary),
                    cv_recommended = COALESCE(:cv_recommended, cv_recommended),
-                   cv_file_id = COALESCE(:cv_file_id, cv_file_id), ai_evaluated = TRUE, updated_at = now()
+                   cv_file_id = COALESCE(:cv_file_id, cv_file_id), ai_evaluated = TRUE,
+                   verified_at = now(), verify_note = NULL,
+                   status = CASE WHEN :score IN ('D', 'F') AND status = 'result' THEN 'dismissed' ELSE status END,
+                   auto_reason = CASE WHEN :score IN ('D', 'F') AND status = 'result' THEN 'verificada_df'
+                                      ELSE auto_reason END,
+                   updated_at = now()
             WHERE id = :id
-        """), {**after, "id": offer_id})
+        """), {**after, "title": title, "dkey": dedupe_key(current.get("company"), title), "id": offer_id})
         db.commit()
     return get_offer(offer_id)
