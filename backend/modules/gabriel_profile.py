@@ -80,5 +80,7 @@ Son cursos APROBADOS, sin vencimiento: nunca escribir "vigente", "al día", "ren
   título (Automatismos y Control, Mediciones e Instalaciones Eléctricas). SIN experiencia laboral
   en el área: no afirmar que calibró instrumentos ni que trabajó con lazos de control.
 • Seguridad HSE: Control de Pozos / Well Control, H2S, trabajo en altura, análisis de riesgo
+• Soldadura: SIN experiencia: NO sabe soldar (no hace soldadura eléctrica, MIG/TIG ni trabajos metalúrgicos)
+  y NUNCA se debe decir que suelda. Si un aviso pide soldadura, NUNCA va en "cumple": va en "no_cumple" o en "excluyentes_no_cumple" si es excluyente.
 • Software: AutoCAD, MS Office, Google Workspace | Inglés técnico (lectura)
 • Programación: POO, bases de datos (UTN, en curso)"""

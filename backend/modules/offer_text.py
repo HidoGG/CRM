@@ -69,6 +69,93 @@ def in_zone(location: str | None, title: str | None = "") -> bool | None:
     return None
 
 
+# Palabras que acompañan a un lugar sin decir nada del puesto ("Sucursal
+# Tortuguitas, Argentina"): una cita así no es un motivo de descarte.
+_PLACE_FILLER = {"sucursal", "base", "sede", "planta", "oficina", "ubicacion", "ubicada", "ubicado",
+                 "lugar", "localidad", "ciudad", "provincia", "prov", "pcia", "zona", "de", "del", "en",
+                 "la", "el", "los", "las", "y", "trabajo", "argentina", "pais", "region", "partido"}
+
+
+def place_quote(quote: str | None) -> bool | None:
+    """¿La frase es solo un lugar? None = no es un lugar (es un requisito);
+    True = es un lugar de Neuquén / Río Negro; False = es un lugar de otra zona.
+    Si tiene palabras que no son lugar ni relleno, es un requisito (None)."""
+    q = f" {plain(quote)} "
+    if not q.strip():
+        return None
+    rest = q
+    found_zone = found_out = False
+    for place in sorted(ZONE_WORDS + OUTSIDE_PLACES, key=len, reverse=True):
+        if f" {place} " in rest:
+            if place in ZONE_WORDS:
+                found_zone = True
+            else:
+                found_out = True
+            rest = rest.replace(f" {place} ", " ")
+    words = [w for w in rest.split() if w not in _PLACE_FILLER]
+    if words or not (found_zone or found_out):
+        return None
+    return True if found_zone and not found_out else False
+
+
+# ── Fecha de publicación (texto libre del portal) ───────────────────────────
+
+_MONTHS = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6, "julio": 7,
+           "agosto": 8, "septiembre": 9, "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12,
+           "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7,
+           "august": 8, "september": 9, "october": 10, "november": 11, "december": 12}
+
+
+def parse_posted_date(value: str | None, seen_on=None):
+    """La fecha de publicación que muestra el portal, o None si no se entiende.
+
+    "08/01/2025", "2025-01-08", "4 de diciembre de 2026", "Noviembre de 2026"
+    (→ el último día de ese mes, para no marcar viejo de más), "Hace 3 días" /
+    "hace 2 semanas" / "hace 7 meses" (contado desde seen_on, cuando apareció)."""
+    import calendar
+    from datetime import date, timedelta
+
+    p = plain(value)
+    if not p:
+        return None
+    m = re.search(r"\b(\d{4}) (\d{1,2}) (\d{1,2})\b", p)  # 2025-01-08 (plain cambia - por espacio)
+    try:
+        if m:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        m = re.search(r"\b(\d{1,2}) (\d{1,2}) (\d{4})\b", p)  # 08/01/2025
+        if m:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        m = re.search(r"\b(\d{1,2}) (?:de )?([a-z]+) (?:de )?(\d{4})\b", p)
+        if m and m.group(2) in _MONTHS:
+            return date(int(m.group(3)), _MONTHS[m.group(2)], int(m.group(1)))
+        m = re.search(r"\b([a-z]+) (?:de )?(\d{4})\b", p)
+        if m and m.group(1) in _MONTHS:
+            y, mo = int(m.group(2)), _MONTHS[m.group(1)]
+            return date(y, mo, calendar.monthrange(y, mo)[1])
+    except ValueError:
+        return None
+    m = re.search(r"\bhace (\d+|un|una) (dia|dias|semana|semanas|mes|meses|ano|anos)\b", p)
+    if m and seen_on is not None:
+        n = 1 if m.group(1) in ("un", "una") else int(m.group(1))
+        days = {"dia": 1, "dias": 1, "semana": 7, "semanas": 7, "mes": 30, "meses": 30,
+                "ano": 365, "anos": 365}[m.group(2)]
+        base = seen_on.date() if hasattr(seen_on, "date") else seen_on
+        return base - timedelta(days=n * days)
+    return None
+
+
+OLD_POSTING_DAYS = 183  # "más de 6 meses"
+
+
+def is_old_posting(value: str | None, seen_on=None, today=None) -> bool:
+    from datetime import date
+
+    posted = parse_posted_date(value, seen_on)
+    if posted is None:
+        return False
+    return ((today or date.today()) - posted).days > OLD_POSTING_DAYS
+
+
 # ── Núcleo del puesto (para deduplicar) ─────────────────────────────────────
 
 # Siglas que un portal escribe y otro desarrolla.

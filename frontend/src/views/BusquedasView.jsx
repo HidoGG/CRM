@@ -787,6 +787,7 @@ const AUTO_REASON_TEXT = {
   empresa_excluida: 'La sacó el sistema: la empresa está en «Empresas excluidas».',
   ya_postulado: 'Movida por el sistema: llegó un mail que confirma esta postulación.',
   rechazado: 'Movida por el sistema: llegó un mail de rechazo de esta postulación.',
+  otra_zona: 'La sacó el sistema: al verificar el aviso, el puesto es de otra zona (fuera de Neuquén y Río Negro).',
   verificada_df: 'La sacó el sistema: al verificar el aviso completo la nota bajó a D o F (el motivo copiado del aviso está arriba).',
 };
 
@@ -961,6 +962,11 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>{offer.title}</h3>
             {isNew && <Tag bg="var(--accent-subtle)" color="var(--accent)">Nueva</Tag>}
+            {offer.old_posting && (
+              <span title={`Según el portal se publicó el ${offer.posted_date ? fmtDate(`${offer.posted_date}T12:00:00`) : offer.posted_text}: más de 6 meses. Puede estar cerrado aunque el link ande.`} style={{ display: 'inline-flex' }}>
+                <Tag bg="var(--red-bg)" color="var(--red-text)">Aviso viejo</Tag>
+              </span>
+            )}
             {isUnverified(offer) && (
               <span title={unverifiedHint(offer)} style={{ display: 'inline-flex' }}>
                 <Tag bg="var(--amber-bg)" color="var(--amber-text)">Nota sin verificar</Tag>
@@ -1142,9 +1148,19 @@ function ReevaluateButton({ offer }) {
               ))}
             </span>
           )}
-          {['D', 'F'].includes(after.score) && offer.status === 'result' && (
+          {after.out_of_zone && (
+            <span style={{ color: 'var(--amber-text)' }}>📍 Según el aviso, el puesto es de otra zona.</span>
+          )}
+          {(['D', 'F'].includes(after.score) || after.out_of_zone) && offer.status === 'result'
+            && (offer.application_status || 'pendiente') === 'pendiente' && (
             <span style={{ color: 'var(--amber-text)' }}>
               Si aplicás, pasa a Descartadas con este motivo (se puede restaurar).
+            </span>
+          )}
+          {(['D', 'F'].includes(after.score) || after.out_of_zone)
+            && (offer.application_status || 'pendiente') !== 'pendiente' && (
+            <span style={{ color: 'var(--text-muted)' }}>
+              Ya te postulaste: la nota se guarda como dato, pero la oferta no sale de Mis postulaciones.
             </span>
           )}
           <div style={{ display: 'flex', gap: 6 }}>

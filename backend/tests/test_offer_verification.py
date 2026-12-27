@@ -168,3 +168,52 @@ def test_error_de_cuota_se_reconoce():
     assert job_search.is_quota_error(Fake("x"))
     assert job_search.is_quota_error(RuntimeError("429 RESOURCE_EXHAUSTED. quota"))
     assert not job_search.is_quota_error(RuntimeError("500 internal"))
+
+
+# ── Reglas nuevas del 27/12 ─────────────────────────────────────────────────
+
+FINNING = "Finning busca Técnico (a) - Oficial 1. Sucursal Tortuguitas, Argentina. Experiencia en motores."
+
+
+def test_un_lugar_de_otra_zona_no_es_motivo_y_descarta_por_zona():
+    offer = _clean_offer({"puesto": "Técnico (a) - Oficial 1", "empresa": "Finning", "score": "F",
+                          "cita_descarte": "Sucursal Tortuguitas, Argentina", "resumen_aviso": SUMMARY},
+                         set(), source_text=FINNING)
+    assert offer["out_of_zone"] and offer["provincia"] == "otra"  # → se descarta por zona
+    assert offer["score"] == "C" and offer["discard_quote"] == ""
+    assert "📍 es de otra zona" in offer["reason"]
+
+
+def test_un_lugar_de_la_zona_no_vale_como_cita():
+    src = "Operador en Añelo, Neuquén. Requisitos: secundario completo."
+    offer = _clean_offer({"puesto": "Operador", "empresa": "X", "score": "F", "cita_descarte": "Añelo, Neuquén",
+                          "resumen_aviso": SUMMARY, "provincia": "Neuquén"}, set(), source_text=src)
+    assert offer["score"] == "C" and not offer["out_of_zone"]
+
+
+def test_requisito_con_lugar_sigue_siendo_requisito():
+    from modules.offer_text import place_quote
+    assert place_quote("Residencia en Buenos Aires excluyente") is None
+    assert place_quote("Sucursal Tortuguitas, Argentina") is False
+    assert place_quote("Neuquén") is True
+
+
+def test_aviso_viejo():
+    from datetime import date, datetime
+    from modules.offer_text import is_old_posting, parse_posted_date
+    today, seen = date(2026, 12, 27), datetime(2026, 12, 20)
+    assert is_old_posting("08/01/2025", seen, today)
+    assert is_old_posting("2025-01-08", seen, today)
+    assert not is_old_posting("4 de diciembre de 2026", seen, today)
+    assert not is_old_posting("Noviembre de 2026", seen, today)
+    assert is_old_posting("hace 8 meses", seen, today)
+    assert not is_old_posting("Últimas 2 semanas", seen, today)  # no se entiende → no se marca
+    assert parse_posted_date("Noviembre de 2026") == date(2026, 11, 30)
+
+
+def test_perfil_dice_que_no_sabe_soldar():
+    from modules.gabriel_profile import GABRIEL_PROFILE
+    from modules.profile_claims import POSITIVE_PROFILE, is_backed
+    assert "NO sabe soldar" in GABRIEL_PROFILE
+    assert "soldar" not in POSITIVE_PROFILE.lower()  # nunca puede respaldar un «cumple»
+    assert not is_backed("sabe soldar")
