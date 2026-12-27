@@ -468,7 +468,7 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
 
 
 # Claves del dict de _clean_offer que NO son columnas de job_offers.
-_NOT_COLUMNS = {"provincia", "discard_quote"}
+_NOT_COLUMNS = {"provincia", "discard_quote", "verify_before"}
 
 
 def _db_params(offer: dict) -> dict:
@@ -742,6 +742,17 @@ async def _run_internet(run_at) -> dict:
                  if (row := _existing_offer(db, o)) is None or row[1] == "gmail"]
     verify = await verify_new_offers(fresh, cvs, run_at)
 
+    verify_items: list[dict] = []  # qué pasó con cada oferta verificada (para el resumen)
+
+    def _verified(offer: dict, outcome: str, offer_id=None, existing_title=None) -> None:
+        if offer.get("verified_at"):
+            before = offer.get("verify_before") or {}
+            verify_items.append({
+                "title_before": before.get("title"), "title": offer["title"], "company": offer["company"],
+                "score_before": before.get("score"), "score": offer["score"], "outcome": outcome,
+                "id": offer_id, "existing_title": existing_title,
+            })
+
     with Session(engine) as db:
         for offer in candidates:
             dkey = dedupe_key(offer["company"], offer["title"])
@@ -754,9 +765,16 @@ async def _run_internet(run_at) -> dict:
                 # que después se le muestre a la IA no viene de un mail).
                 _merge_internet_into_gmail(db, int(exists[0]), offer, run_at, dismiss=low_verified)
                 merged += 1
+                _verified(offer, "descartada" if low_verified else "guardada", int(exists[0]))
                 continue
             if exists:
+                # Al verificarla puede cambiar el título y resultar ser una que ya
+                # estaba guardada: se dice cuál (antes se contaba como repetida sin más).
                 known += 1
+                if offer.get("verified_at"):
+                    title_row = db.execute(text("SELECT title FROM job_offers WHERE id = :id"),
+                                           {"id": int(exists[0])}).fetchone()
+                    _verified(offer, "ya_estaba", int(exists[0]), title_row[0] if title_row else None)
                 continue
             # Link vencido (404, "ya no está disponible"…): se guarda directo en
             # Descartadas con el motivo, para que no vuelva a entrar y se pueda
@@ -786,10 +804,14 @@ async def _run_internet(run_at) -> dict:
             ).fetchone()
             if new_id and low_verified and not is_expired:
                 verified_df += 1
+                _verified(offer, "descartada", int(new_id[0]))
             elif new_id and not is_expired:
                 inserted_ids.append(int(new_id[0]))
+                _verified(offer, "guardada", int(new_id[0]))
             else:
                 known += 1
+                if new_id:
+                    _verified(offer, "vencida", int(new_id[0]))
         db.commit()
 
     return {
@@ -803,7 +825,7 @@ async def _run_internet(run_at) -> dict:
         "excluded": excluded,
         "expired": expired,
         "sources": len(sources),
-        "verify": {**verify, "dismissed": verified_df},
+        "verify": {**verify, "dismissed": verified_df, "items": verify_items},
     }
 
 
@@ -1179,6 +1201,7 @@ VERIFY_NOTES = {
 def apply_verification(offer: dict, match: dict, when) -> None:
     """Pisa la evaluación de `offer` con la verificada (match) y deja la marca."""
     old = offer["score"]
+    offer["verify_before"] = {"title": offer.get("title"), "score": old}
     for k in _REEVAL_FIELDS:
         if match.get(k) is not None:
             offer[k] = match[k]

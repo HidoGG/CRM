@@ -15,6 +15,7 @@ async function downloadCv(cvId, fileName) {
   URL.revokeObjectURL(blobUrl);
 }
 import { useGmailAlerts, useJobOffers, useLastJobSearch } from '../lib/queries';
+import { LoadState, isReady } from '../components/LoadState';
 import {
   APPLICATION_STATUS,
   APPLICATION_STATUS_LABEL,
@@ -82,9 +83,14 @@ export function BusquedasView() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [tab, setTab] = useState('result');
-  const results = useJobOffers('result').data || [];
-  const saved = useJobOffers('saved').data || [];
-  const dismissed = useJobOffers('dismissed').data || [];
+  const resultsQuery = useJobOffers('result');
+  const savedQuery = useJobOffers('saved');
+  const dismissedQuery = useJobOffers('dismissed');
+  const results = resultsQuery.data || [];
+  const saved = savedQuery.data || [];
+  const dismissed = dismissedQuery.data || [];
+  // Mientras no llegan, nada de ceros ni «no hay resultados»: Cargando… / No se pudo conectar
+  const tabQuery = { result: resultsQuery, saved: savedQuery, dismissed: dismissedQuery };
   const [busyId, setBusyId] = useState(null);
   const [actionError, setActionError] = useState('');
   const [undo, setUndo] = useState(null); // { offer, prevStatus, text }
@@ -150,7 +156,8 @@ export function BusquedasView() {
     }
   }
 
-  const tabCounts = { result: results.length, saved: saved.length, dismissed: dismissed.length };
+  const countOf = (id, list) => (isReady(tabQuery[id]) ? list.length : '…');
+  const tabCounts = { result: countOf('result', results), saved: countOf('saved', saved), dismissed: countOf('dismissed', dismissed) };
 
   return (
     <div className="flex flex-col gap-5">
@@ -225,7 +232,8 @@ export function BusquedasView() {
         </div>
       )}
 
-      {tab === 'result' && (
+      {!isReady(tabQuery[tab]) && <LoadState query={tabQuery[tab]} what="las ofertas" />}
+      {tab === 'result' && isReady(resultsQuery) && (
         <ResultsTab
           offers={results}
           busyId={busyId}
@@ -235,7 +243,7 @@ export function BusquedasView() {
           onSearched={refreshOffers}
         />
       )}
-      {tab === 'saved' && (
+      {tab === 'saved' && isReady(savedQuery) && (
         <SavedTab
           offers={saved}
           busyId={busyId}
@@ -244,7 +252,7 @@ export function BusquedasView() {
           onAnalyze={openInAssistant}
         />
       )}
-      {tab === 'dismissed' && (
+      {tab === 'dismissed' && isReady(dismissedQuery) && (
         <DismissedTab
           offers={dismissed}
           busyId={busyId}
@@ -498,6 +506,13 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
   );
 }
 
+const VERIFY_OUTCOME_TEXT = {
+  guardada: () => 'quedó en Resultados',
+  descartada: () => 'fue a Descartadas (se puede restaurar)',
+  vencida: () => 'el aviso está vencido: fue a Descartadas',
+  ya_estaba: (v) => `era la misma que ya tenías guardada${v.existing_title ? ` («${v.existing_title}»)` : ''}: no se agregó otra tarjeta`,
+};
+
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 function SearchSummary({ summary, saved = false }) {
@@ -587,6 +602,14 @@ function SearchSummary({ summary, saved = false }) {
         {verifyParts.length > 0 && (
           <span>🔎 Verificación: {verifyParts.join(' · ')}.</span>
         )}
+        {(verify?.items || []).filter((v) => v.score !== v.score_before || v.outcome === 'ya_estaba').map((v, i) => (
+          <span key={i} style={{ paddingLeft: 18 }}>
+            {v.score > v.score_before ? '⬇' : v.score < v.score_before ? '⬆' : '='} «{v.title}» ({v.company}):
+            {' '}{v.score_before} → {v.score}
+            {v.title_before && v.title_before !== v.title ? ` (antes se llamaba «${v.title_before}»)` : ''}
+            {' — '}{VERIFY_OUTCOME_TEXT[v.outcome] ? VERIFY_OUTCOME_TEXT[v.outcome](v) : v.outcome}
+          </span>
+        ))}
         {appParts.length > 0 && (
           <span>📬 Avisos de postulación: {appParts.join(' · ')}.</span>
         )}

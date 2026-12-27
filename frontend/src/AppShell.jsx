@@ -7,6 +7,7 @@ import { Topbar } from './components/layout/Topbar';
 import { NewContactModal } from './components/ContactForm';
 import { HoyView } from './views/HoyView';
 import { OperacionesView } from './views/OperacionesView';
+import { LoadState, isReady } from './components/LoadState';
 import { ContactsView } from './views/ContactsView';
 import { ImportsView } from './views/ImportsView';
 import { EnviosView } from './views/EnviosView';
@@ -680,6 +681,9 @@ function AuthenticatedApp({ theme, toggleTheme }) {
           <Route
             path="/operaciones"
             element={
+              !isReady(contactsQuery) ? (
+                <LoadState query={contactsQuery} what="los contactos" />
+              ) : (
               <OperacionesView
                 actionableContacts={actionableContacts}
                 activeActionFilter={activeActionFilter}
@@ -703,6 +707,7 @@ function AuthenticatedApp({ theme, toggleTheme }) {
                 loadingHistory={loadingHistory}
                 statusDistribution={statusDistribution}
               />
+              )
             }
           />
           <Route
