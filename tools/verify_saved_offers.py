@@ -30,6 +30,52 @@ from sqlmodel import Session  # noqa: E402
 from modules import job_search  # noqa: E402
 from modules.database import engine  # noqa: E402
 
+# ── Control de gasto (estimado, en US$) ─────────────────────────────────────
+# Búsqueda de Google: US$ 14 cada 1.000 búsquedas (modelos Gemini 3+, después de
+# las 5.000 gratis del mes: se cuentan todas como pagas, por las dudas).
+# Texto: precio de referencia de Flash (entrada 0,50 / salida 3 por millón).
+BUDGET_USD = float(os.environ.get("VERIFY_BUDGET_USD", "2"))
+SEARCH_USD, IN_USD, OUT_USD = 14 / 1000, 0.50 / 1e6, 3.0 / 1e6
+SPENT = {"usd": 0.0, "searches": 0, "calls": 0, "in_tok": 0, "out_tok": 0}
+STOP = {"why": ""}
+_orig_client = job_search._client
+
+
+def _counting_client():
+    client = _orig_client()
+    real = client.aio.models.generate_content
+
+    async def counted(*args, **kwargs):
+        resp = await real(*args, **kwargs)
+        SPENT["calls"] += 1
+        u = getattr(resp, "usage_metadata", None)
+        tin = getattr(u, "prompt_token_count", 0) or 0
+        tout = (getattr(u, "candidates_token_count", 0) or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
+        searches = 0
+        for cand in (getattr(resp, "candidates", None) or []):
+            gm = getattr(cand, "grounding_metadata", None)
+            searches += len(getattr(gm, "web_search_queries", None) or [])
+        SPENT["in_tok"] += tin; SPENT["out_tok"] += tout; SPENT["searches"] += searches
+        SPENT["usd"] += searches * SEARCH_USD + tin * IN_USD + tout * OUT_USD
+        return resp
+
+    client.aio.models.generate_content = counted
+    return client
+
+
+job_search._client = _counting_client
+# Una verificación cuesta como mucho ~US$ 0,15: se frena antes de pasar el tope.
+_MARGIN = 0.15
+
+
+def _budget_left() -> bool:
+    if not STOP["why"] and SPENT["usd"] + _MARGIN > BUDGET_USD:
+        STOP["why"] = f"tope de US$ {BUDGET_USD:.2f}"
+    return not STOP["why"]
+
+
+FIRST_IDS = [int(x) for x in os.environ.get("VERIFY_FIRST", "").split(",") if x.strip()]
+
 
 def _offers():
     with Session(engine) as db:
@@ -37,22 +83,31 @@ def _offers():
             SELECT id, title, company, location, score, origin, url, url_previous, posted_text
             FROM job_offers
             WHERE score IN ('A', 'B') AND status IN ('result', 'saved') AND origin <> 'gmail'
-            ORDER BY score, id
-        """)).mappings().all()
+              AND verified_at IS NULL
+            ORDER BY (id = ANY(:first)) DESC, score, id
+        """), {"first": FIRST_IDS}).mappings().all()
         cvs = job_search._cv_catalog(db)
     return [dict(r) for r in rows], cvs
 
 
 async def _one(offer, cvs, sem):
     async with sem:
+        if not _budget_left():
+            return {"offer": offer, "error": f"no se verificó: se frenó por {STOP['why']}"}
         try:
             match, sources = await job_search.research_offer(offer, cvs)
         except job_search.GeminiQuotaError:
+            STOP["why"] = STOP["why"] or "límite de Gemini"
             return {"offer": offer, "error": "límite de Gemini"}
         except Exception as exc:
             return {"offer": offer, "error": f"{type(exc).__name__}: {exc}"[:200]}
         result = {"offer": offer, "match": match, "sources": sources}
         if match and match["score"] in ("D", "F"):
+            if not _budget_left():
+                result["second_score"] = None
+                result["doubtful"] = True
+                result["second_error"] = f"sin 2ª evaluación: {STOP['why']}"
+                return result
             try:
                 again, _ = await job_search.research_offer(offer, cvs)
             except Exception as exc:
@@ -101,6 +156,8 @@ async def main():
     (out / f"plan_verify_{stamp}.json").write_text(json.dumps(plan, ensure_ascii=False, indent=1, default=str),
                                                    encoding="utf-8")
     print("\n".join(lines))
+    print(f"\nGasto estimado: US$ {SPENT['usd']:.2f} ({SPENT['calls']} llamadas, {SPENT['searches']} búsquedas de Google, "
+          f"{SPENT['in_tok']} tokens de entrada, {SPENT['out_tok']} de salida)" + (f" — FRENADO: {STOP['why']}" if STOP['why'] else ""))
     print(f"\nTabla: respaldos/verificacion_{stamp}.md — plan: respaldos/plan_verify_{stamp}.json (NO aplicado)")
 
 

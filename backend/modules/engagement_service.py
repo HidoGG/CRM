@@ -807,6 +807,15 @@ def _sender_address(from_header: str) -> str:
     return m.group(0).lower() if m else ""
 
 
+def _mark_contact_jobs_replied(session, contact_id: int, at) -> None:
+    """Todos los envíos del contacto quedan como respondidos: así el chequeo de
+    respuestas no vuelve a leer el mismo hilo desde otro envío."""
+    session.execute(text("""
+        UPDATE email_jobs SET replied_at = :at
+        WHERE contact_id = :id AND status IN ('sent', 'bounced') AND replied_at IS NULL
+    """), {"at": at, "id": contact_id})
+
+
 def _store_derivation(job: dict, deriv, reply_thread_id: str | None, *,
                       replied_at: datetime | None = None, already_done: bool = False,
                       update_status: bool = True) -> str:
@@ -826,6 +835,17 @@ def _store_derivation(job: dict, deriv, reply_thread_id: str | None, *,
     target = deriv.target
     note = None
     with get_session() as session:
+        # La misma derivación ya estaba guardada: un contacto con varios mails
+        # enviados la volvía a encontrar desde otro envío en la corrida
+        # siguiente (Tecpetrol 26/12 y 27/12: dos veces en el historial y la
+        # tarea reiniciada). Solo se marcan sus envíos como respondidos.
+        prev = session.execute(text("""
+            SELECT derivation_kind, derivation_target, derivation_status FROM contacts WHERE id = :id
+        """), {"id": job["contact_id"]}).fetchone()
+        if prev and prev[0] == deriv.kind and (prev[1] or "") == (target or ""):
+            _mark_contact_jobs_replied(session, job["contact_id"], at)
+            print(f"[engagement] Derivación de {job['email']} ya registrada: no se repite")
+            return prev[2] or "pendiente"
         plan = _plan_derivation(session, job["contact_id"], deriv, already_done)
         task_status = plan["task_status"]
         if task_status == "ya_contactada":
@@ -851,7 +871,11 @@ def _store_derivation(job: dict, deriv, reply_thread_id: str | None, *,
             st, na = "sacar", "revisar_manual"
         else:
             st, na = "revisar", "revisar"
-        status_sql = "status = :st, next_action = :na," if update_status else ""
+        # La tarea es para ahora: el seguimiento pasa al día de la derivación
+        # (si no, quedaba una fecha vieja vencida, ej. 2/12).
+        status_sql = ("status = :st, next_action = :na, "
+                      "follow_up_date = CAST((CAST(:at AS TIMESTAMPTZ) AT TIME ZONE 'America/Argentina/Buenos_Aires') AS DATE),"
+                      if update_status else "")
         session.execute(text(f"""
             UPDATE contacts
             SET reply_kind = 'derivacion', replied_at = :at, reply_seen_at = NULL,
@@ -874,6 +898,7 @@ def _store_derivation(job: dict, deriv, reply_thread_id: str | None, *,
                    thread_id = COALESCE(CAST(:thread_id AS TEXT), thread_id)
             WHERE id = :id
         """), {"at": at, "thread_id": reply_thread_id, "id": job["id"]})
+        _mark_contact_jobs_replied(session, job["contact_id"], at)
         session.execute(text("""
             UPDATE email_jobs SET status = 'cancelled', error_message = 'Derivó'
             WHERE contact_id = :id AND status = 'pending'
