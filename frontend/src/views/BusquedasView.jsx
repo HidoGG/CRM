@@ -845,7 +845,7 @@ function SavedOfferCard({ offer, busy, onPatch, onRemove, onAnalyze }) {
             </select>
           </label>
           {offer.applied_at && (
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Postulado: {fmtDate(offer.applied_at)}</span>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{offer.applied_before ? 'Postulado antes del' : 'Postulado:'} {fmtDate(offer.applied_at)}</span>
           )}
           {offer.last_contact_at && (
             <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Último seguimiento: {fmtDate(offer.last_contact_at)}</span>

@@ -1051,9 +1051,11 @@ def update_offer(offer_id: int, payload) -> dict | None:
         fields["application_status"] = payload.application_status
         if payload.application_status == "postulado" and not current.get("applied_at"):
             fields["applied_at"] = now
+            fields["applied_before"] = False
         if payload.application_status == "pendiente":
             # Volver a "Pendiente" = todavía no te postulaste: la fecha no tiene sentido.
             fields["applied_at"] = None
+            fields["applied_before"] = False
         if payload.application_status in ("en_proceso", "entrevista"):
             fields["last_contact_at"] = now
 
