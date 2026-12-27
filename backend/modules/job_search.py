@@ -98,6 +98,7 @@ ingeniero; 100% administrativos sin componente técnico.
 Una nota D o F SIEMPRE necesita "cita_descarte": la frase del aviso que lo descarta, copiada
 TEXTUALMENTE de los resultados (letra por letra). Un sistema automático la busca en el texto:
 si no está, la nota sube a C. Si el aviso no dice algo concreto que lo descarte, la nota es C o más.
+Un LUGAR nunca es motivo de D/F: si el puesto es en otra provincia, poné "provincia": "Otra".
 SUMAN: Training / Trainee / Junior / Asistente / en formación; empresas con programas de carrera
 (YPF, Tecpetrol, PAE, Shell, TotalEnergies, SLB, Halliburton, Weatherford); piden título técnico;
 coinciden con sus certificaciones (BOP, Well Control, H2S) o con su habilitación para Enganchador.
@@ -416,10 +417,17 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
     if score not in {"A", "B", "C", "D", "F"}:
         score = "C"
     discard_quote = str(item.get("cita_descarte") or "").strip()
+    # Un lugar no es motivo de descarte ("Sucursal Tortuguitas, Argentina"):
+    # si es de otra zona, se descarta por zona; si es de la zona, no vale como cita.
+    place = offer_text.place_quote(discard_quote) if score in ("D", "F") else None
+    out_of_zone = place is False
+    raw_quote = discard_quote
+    if place is not None:
+        discard_quote = ""
     score, floor_note = floor_low_score(score, discard_quote, source_text)
     if score not in ("D", "F"):
         discard_quote = ""
-    provincia = _normalize_text(item.get("provincia"))
+    provincia = "otra" if out_of_zone else _normalize_text(item.get("provincia"))
     url = str(item.get("url") or "").strip() or None
     # Gemini a veces devuelve el link de redirección de Google → se cambia por el real
     if url and redirects and url in redirects:
@@ -444,6 +452,8 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
             reason = f"{reason} (⚖ {note})" if reason else f"⚖ {note}"
     if discard_quote:
         reason = f"{reason} (📌 del aviso: «{discard_quote}»)"
+    if out_of_zone:
+        reason = f"{reason} (📍 es de otra zona: «{raw_quote}»)".strip()
     return {
         "title": title[:300],
         "company": (str(item.get("empresa") or "").strip() or "Confidencial")[:200],
@@ -462,13 +472,14 @@ def _clean_offer(item: dict, verified_keys: set[str], redirects: dict[str, str] 
         "aviso_summary": aviso_summary[:3000],
         "url_verified": bool(key and _is_specific_page(url) and unquote(key) in verified_keys),
         "discard_quote": discard_quote,
+        "out_of_zone": out_of_zone,
         "verified_at": None,
         "verify_note": None,
     }
 
 
 # Claves del dict de _clean_offer que NO son columnas de job_offers.
-_NOT_COLUMNS = {"provincia", "discard_quote"}
+_NOT_COLUMNS = {"provincia", "discard_quote", "verify_before", "out_of_zone"}
 
 
 def _db_params(offer: dict) -> dict:
@@ -742,21 +753,41 @@ async def _run_internet(run_at) -> dict:
                  if (row := _existing_offer(db, o)) is None or row[1] == "gmail"]
     verify = await verify_new_offers(fresh, cvs, run_at)
 
+    verify_items: list[dict] = []  # qué pasó con cada oferta verificada (para el resumen)
+
+    def _verified(offer: dict, outcome: str, offer_id=None, existing_title=None) -> None:
+        if offer.get("verified_at"):
+            before = offer.get("verify_before") or {}
+            verify_items.append({
+                "title_before": before.get("title"), "title": offer["title"], "company": offer["company"],
+                "score_before": before.get("score"), "score": offer["score"], "outcome": outcome,
+                "id": offer_id, "existing_title": existing_title,
+            })
+
     with Session(engine) as db:
         for offer in candidates:
             dkey = dedupe_key(offer["company"], offer["title"])
             exists = _existing_offer(db, offer)
             # Bajó a D/F al verificar el aviso → Descartadas con el motivo (se puede restaurar)
-            low_verified = bool(offer.get("verified_at")) and offer["score"] in ("D", "F")
+            low_verified = bool(offer.get("verified_at")) and (offer["score"] in ("D", "F") or offer.get("out_of_zone"))
+            low_reason = "otra_zona" if offer.get("out_of_zone") else "verificada_df"
             if exists and exists[1] == "gmail":
                 # Ya estaba por una alerta de Gmail: queda UNA tarjeta con los dos
                 # sellos, y los datos visibles pasan a ser los de internet (así lo
                 # que después se le muestre a la IA no viene de un mail).
-                _merge_internet_into_gmail(db, int(exists[0]), offer, run_at, dismiss=low_verified)
+                _merge_internet_into_gmail(db, int(exists[0]), offer, run_at,
+                                           dismiss=low_reason if low_verified else None)
                 merged += 1
+                _verified(offer, "descartada" if low_verified else "guardada", int(exists[0]))
                 continue
             if exists:
+                # Al verificarla puede cambiar el título y resultar ser una que ya
+                # estaba guardada: se dice cuál (antes se contaba como repetida sin más).
                 known += 1
+                if offer.get("verified_at"):
+                    title_row = db.execute(text("SELECT title FROM job_offers WHERE id = :id"),
+                                           {"id": int(exists[0])}).fetchone()
+                    _verified(offer, "ya_estaba", int(exists[0]), title_row[0] if title_row else None)
                 continue
             # Link vencido (404, "ya no está disponible"…): se guarda directo en
             # Descartadas con el motivo, para que no vuelva a entrar y se pueda
@@ -782,14 +813,18 @@ async def _run_internet(run_at) -> dict:
                 """),
                 {**_db_params(offer), "dkey": dkey, "run_at": run_at,
                  "status": "dismissed" if (is_expired or low_verified) else "result",
-                 "auto_reason": "vencida" if is_expired else ("verificada_df" if low_verified else None)},
+                 "auto_reason": "vencida" if is_expired else (low_reason if low_verified else None)},
             ).fetchone()
             if new_id and low_verified and not is_expired:
                 verified_df += 1
+                _verified(offer, "descartada", int(new_id[0]))
             elif new_id and not is_expired:
                 inserted_ids.append(int(new_id[0]))
+                _verified(offer, "guardada", int(new_id[0]))
             else:
                 known += 1
+                if new_id:
+                    _verified(offer, "vencida", int(new_id[0]))
         db.commit()
 
     return {
@@ -803,7 +838,7 @@ async def _run_internet(run_at) -> dict:
         "excluded": excluded,
         "expired": expired,
         "sources": len(sources),
-        "verify": {**verify, "dismissed": verified_df},
+        "verify": {**verify, "dismissed": verified_df, "items": verify_items},
     }
 
 
@@ -819,7 +854,7 @@ def _existing_offer(db: Session, offer: dict):
     ).fetchone()
 
 
-def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at, dismiss: bool = False) -> None:
+def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at, dismiss: str | None = None) -> None:
     """Pisa TODOS los datos visibles con los de internet (también `url`, que es
     lo único que puede llegar a la IA). El link del aviso que vino en el mail se
     guarda en `mail_link` (solo para mostrar si internet no trajo uno confirmado)
@@ -842,8 +877,13 @@ def _merge_internet_into_gmail(db: Session, offer_id: int, offer: dict, run_at, 
                 aviso_summary = :aviso_summary, url_verified = :url_verified,
                 ai_evaluated = TRUE, keyword_score = NULL, origin = 'both',
                 verified_at = :verified_at, verify_note = :verify_note,
-                status = CASE WHEN :dismiss AND status = 'result' THEN 'dismissed' ELSE status END,
-                auto_reason = CASE WHEN :dismiss AND status = 'result' THEN 'verificada_df' ELSE auto_reason END,
+                -- Nunca por la nota si ya te postulaste (application_status ≠ pendiente)
+                status = CASE WHEN CAST(:dismiss AS TEXT) IS NOT NULL AND status = 'result'
+                                   AND COALESCE(application_status, 'pendiente') = 'pendiente'
+                              THEN 'dismissed' ELSE status END,
+                auto_reason = CASE WHEN CAST(:dismiss AS TEXT) IS NOT NULL AND status = 'result'
+                                        AND COALESCE(application_status, 'pendiente') = 'pendiente'
+                                   THEN CAST(:dismiss AS TEXT) ELSE auto_reason END,
                 updated_at = :run_at
             WHERE id = :id
         """),
@@ -972,6 +1012,11 @@ def _with_gmail_info(offer: dict) -> dict:
     offer["gmail_label_short"] = gmail_alerts.short_label(offer.get("gmail_label")) or None
     # Para el filtro por empresa: "SLB" = "Schlumberger", "YPF S.A." = "YPF"…
     offer["company_key"] = offer_text.company_key(offer.get("company")) or "confidencial"
+    # «Aviso viejo»: el portal dice que se publicó hace más de 6 meses
+    seen = offer.get("created_at")
+    posted = offer_text.parse_posted_date(offer.get("posted_text"), seen)
+    offer["posted_date"] = posted.isoformat() if posted else None
+    offer["old_posting"] = offer_text.is_old_posting(offer.get("posted_text"), seen)
     offer["keyword_hits"] = (
         gmail_alerts.keyword_hits(offer.get("title")) if not offer.get("ai_evaluated", True) else []
     )
@@ -1037,7 +1082,8 @@ def update_offer(offer_id: int, payload) -> dict | None:
 
 _REEVAL_TTL = 30 * 60
 _REEVAL_PROPOSALS: dict[int, tuple[float, dict]] = {}
-_REEVAL_FIELDS = ("title", "score", "meets", "gaps", "reason", "aviso_summary", "cv_recommended", "cv_file_id")
+_REEVAL_FIELDS = ("title", "score", "meets", "gaps", "reason", "aviso_summary", "cv_recommended", "cv_file_id",
+                  "posted_text")
 
 
 class ReevaluateError(RuntimeError):
@@ -1100,6 +1146,9 @@ async def reevaluate_offer(offer_id: int, pasted_text: str | None = None) -> dic
     after = {k: match.get(k) for k in _REEVAL_FIELDS}
     after["reason"] = ((after.get("reason") or "") + (" (🔄 vuelta a evaluar con el texto pegado)" if pasted
                                                       else " (🔄 vuelta a evaluar)")).strip()
+    after["out_of_zone"] = bool(match.get("out_of_zone"))
+    if not after.get("posted_text"):
+        after["posted_text"] = offer.get("posted_text")
     _REEVAL_PROPOSALS[offer_id] = (time.monotonic(), after)
     return {"offer_id": offer_id, "before": {k: offer.get(k) for k in _REEVAL_FIELDS}, "after": after,
             "discard_quote": match.get("discard_quote") or "",
@@ -1179,10 +1228,12 @@ VERIFY_NOTES = {
 def apply_verification(offer: dict, match: dict, when) -> None:
     """Pisa la evaluación de `offer` con la verificada (match) y deja la marca."""
     old = offer["score"]
+    offer["verify_before"] = {"title": offer.get("title"), "score": old}
     for k in _REEVAL_FIELDS:
         if match.get(k) is not None:
             offer[k] = match[k]
     offer["discard_quote"] = match.get("discard_quote") or ""
+    offer["out_of_zone"] = bool(match.get("out_of_zone"))
     new = offer["score"]
     if new == old:
         tag = "✔ nota verificada con el aviso"
@@ -1254,12 +1305,20 @@ def apply_reevaluation(offer_id: int) -> dict | None:
                    aviso_summary = COALESCE(NULLIF(:aviso_summary, ''), aviso_summary),
                    cv_recommended = COALESCE(:cv_recommended, cv_recommended),
                    cv_file_id = COALESCE(:cv_file_id, cv_file_id), ai_evaluated = TRUE,
+                   posted_text = COALESCE(NULLIF(:posted_text, ''), posted_text),
                    verified_at = now(), verify_note = NULL,
-                   status = CASE WHEN :score IN ('D', 'F') AND status = 'result' THEN 'dismissed' ELSE status END,
-                   auto_reason = CASE WHEN :score IN ('D', 'F') AND status = 'result' THEN 'verificada_df'
+                   -- A Descartadas por la nota o la zona solo si no te postulaste
+                   status = CASE WHEN (:score IN ('D', 'F') OR :out_zone) AND status = 'result'
+                                      AND COALESCE(application_status, 'pendiente') = 'pendiente'
+                                 THEN 'dismissed' ELSE status END,
+                   auto_reason = CASE WHEN (:score IN ('D', 'F') OR :out_zone) AND status = 'result'
+                                          AND COALESCE(application_status, 'pendiente') = 'pendiente'
+                                      THEN CASE WHEN :out_zone THEN 'otra_zona' ELSE 'verificada_df' END
                                       ELSE auto_reason END,
                    updated_at = now()
             WHERE id = :id
-        """), {**after, "title": title, "dkey": dedupe_key(current.get("company"), title), "id": offer_id})
+        """), {**after, "title": title, "dkey": dedupe_key(current.get("company"), title),
+               "posted_text": after.get("posted_text") or "", "out_zone": bool(after.get("out_of_zone")),
+               "id": offer_id})
         db.commit()
     return get_offer(offer_id)

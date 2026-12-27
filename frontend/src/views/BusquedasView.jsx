@@ -15,6 +15,7 @@ async function downloadCv(cvId, fileName) {
   URL.revokeObjectURL(blobUrl);
 }
 import { useGmailAlerts, useJobOffers, useLastJobSearch } from '../lib/queries';
+import { LoadState, isReady } from '../components/LoadState';
 import {
   APPLICATION_STATUS,
   APPLICATION_STATUS_LABEL,
@@ -82,9 +83,14 @@ export function BusquedasView() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [tab, setTab] = useState('result');
-  const results = useJobOffers('result').data || [];
-  const saved = useJobOffers('saved').data || [];
-  const dismissed = useJobOffers('dismissed').data || [];
+  const resultsQuery = useJobOffers('result');
+  const savedQuery = useJobOffers('saved');
+  const dismissedQuery = useJobOffers('dismissed');
+  const results = resultsQuery.data || [];
+  const saved = savedQuery.data || [];
+  const dismissed = dismissedQuery.data || [];
+  // Mientras no llegan, nada de ceros ni «no hay resultados»: Cargando… / No se pudo conectar
+  const tabQuery = { result: resultsQuery, saved: savedQuery, dismissed: dismissedQuery };
   const [busyId, setBusyId] = useState(null);
   const [actionError, setActionError] = useState('');
   const [undo, setUndo] = useState(null); // { offer, prevStatus, text }
@@ -150,7 +156,8 @@ export function BusquedasView() {
     }
   }
 
-  const tabCounts = { result: results.length, saved: saved.length, dismissed: dismissed.length };
+  const countOf = (id, list) => (isReady(tabQuery[id]) ? list.length : '…');
+  const tabCounts = { result: countOf('result', results), saved: countOf('saved', saved), dismissed: countOf('dismissed', dismissed) };
 
   return (
     <div className="flex flex-col gap-5">
@@ -225,7 +232,8 @@ export function BusquedasView() {
         </div>
       )}
 
-      {tab === 'result' && (
+      {!isReady(tabQuery[tab]) && <LoadState query={tabQuery[tab]} what="las ofertas" />}
+      {tab === 'result' && isReady(resultsQuery) && (
         <ResultsTab
           offers={results}
           busyId={busyId}
@@ -235,7 +243,7 @@ export function BusquedasView() {
           onSearched={refreshOffers}
         />
       )}
-      {tab === 'saved' && (
+      {tab === 'saved' && isReady(savedQuery) && (
         <SavedTab
           offers={saved}
           busyId={busyId}
@@ -244,7 +252,7 @@ export function BusquedasView() {
           onAnalyze={openInAssistant}
         />
       )}
-      {tab === 'dismissed' && (
+      {tab === 'dismissed' && isReady(dismissedQuery) && (
         <DismissedTab
           offers={dismissed}
           busyId={busyId}
@@ -498,6 +506,13 @@ function ResultsTab({ offers, busyId, onSave, onDismiss, onAnalyze, onSearched }
   );
 }
 
+const VERIFY_OUTCOME_TEXT = {
+  guardada: () => 'quedó en Resultados',
+  descartada: () => 'fue a Descartadas (se puede restaurar)',
+  vencida: () => 'el aviso está vencido: fue a Descartadas',
+  ya_estaba: (v) => `era la misma que ya tenías guardada${v.existing_title ? ` («${v.existing_title}»)` : ''}: no se agregó otra tarjeta`,
+};
+
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 function SearchSummary({ summary, saved = false }) {
@@ -587,6 +602,14 @@ function SearchSummary({ summary, saved = false }) {
         {verifyParts.length > 0 && (
           <span>🔎 Verificación: {verifyParts.join(' · ')}.</span>
         )}
+        {(verify?.items || []).filter((v) => v.score !== v.score_before || v.outcome === 'ya_estaba').map((v, i) => (
+          <span key={i} style={{ paddingLeft: 18 }}>
+            {v.score > v.score_before ? '⬇' : v.score < v.score_before ? '⬆' : '='} «{v.title}» ({v.company}):
+            {' '}{v.score_before} → {v.score}
+            {v.title_before && v.title_before !== v.title ? ` (antes se llamaba «${v.title_before}»)` : ''}
+            {' — '}{VERIFY_OUTCOME_TEXT[v.outcome] ? VERIFY_OUTCOME_TEXT[v.outcome](v) : v.outcome}
+          </span>
+        ))}
         {appParts.length > 0 && (
           <span>📬 Avisos de postulación: {appParts.join(' · ')}.</span>
         )}
@@ -764,6 +787,7 @@ const AUTO_REASON_TEXT = {
   empresa_excluida: 'La sacó el sistema: la empresa está en «Empresas excluidas».',
   ya_postulado: 'Movida por el sistema: llegó un mail que confirma esta postulación.',
   rechazado: 'Movida por el sistema: llegó un mail de rechazo de esta postulación.',
+  otra_zona: 'La sacó el sistema: al verificar el aviso, el puesto es de otra zona (fuera de Neuquén y Río Negro).',
   verificada_df: 'La sacó el sistema: al verificar el aviso completo la nota bajó a D o F (el motivo copiado del aviso está arriba).',
 };
 
@@ -938,6 +962,11 @@ function OfferCard({ offer, isNew = false, compact = false, children }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>{offer.title}</h3>
             {isNew && <Tag bg="var(--accent-subtle)" color="var(--accent)">Nueva</Tag>}
+            {offer.old_posting && (
+              <span title={`Según el portal se publicó el ${offer.posted_date ? fmtDate(`${offer.posted_date}T12:00:00`) : offer.posted_text}: más de 6 meses. Puede estar cerrado aunque el link ande.`} style={{ display: 'inline-flex' }}>
+                <Tag bg="var(--red-bg)" color="var(--red-text)">Aviso viejo</Tag>
+              </span>
+            )}
             {isUnverified(offer) && (
               <span title={unverifiedHint(offer)} style={{ display: 'inline-flex' }}>
                 <Tag bg="var(--amber-bg)" color="var(--amber-text)">Nota sin verificar</Tag>
@@ -1119,9 +1148,19 @@ function ReevaluateButton({ offer }) {
               ))}
             </span>
           )}
-          {['D', 'F'].includes(after.score) && offer.status === 'result' && (
+          {after.out_of_zone && (
+            <span style={{ color: 'var(--amber-text)' }}>📍 Según el aviso, el puesto es de otra zona.</span>
+          )}
+          {(['D', 'F'].includes(after.score) || after.out_of_zone) && offer.status === 'result'
+            && (offer.application_status || 'pendiente') === 'pendiente' && (
             <span style={{ color: 'var(--amber-text)' }}>
               Si aplicás, pasa a Descartadas con este motivo (se puede restaurar).
+            </span>
+          )}
+          {(['D', 'F'].includes(after.score) || after.out_of_zone)
+            && (offer.application_status || 'pendiente') !== 'pendiente' && (
+            <span style={{ color: 'var(--text-muted)' }}>
+              Ya te postulaste: la nota se guarda como dato, pero la oferta no sale de Mis postulaciones.
             </span>
           )}
           <div style={{ display: 'flex', gap: 6 }}>
